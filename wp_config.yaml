@@ -1,0 +1,4079 @@
+# ============================================================================
+# Panasonic T-CAP Gen J via HeishaMon – Steuerung in Home Assistant  (Version 4)
+#
+# V4 (Teil 1):
+#   - Vereisungs-Bremse blockiert das Warmwasser (Winter) nicht mehr.
+#   - Zirkulation: Start/Stop jetzt hier im Package (alte UI-Automationen löschen), 1 h Sperre,
+#     Legionellen-Zirkulation 15 Min bei > 59 °C einmal pro Lauf, Stopp setzt letzter_start nicht mehr.
+#   - ΔT-Ziel: Winter tagsüber 4, nachts 5, "WP Pumpe entlasten" ist der einzige Besitzer.
+#
+# V4 (Teil 2):
+#   - Anlauf-Schutz in "WP Anlauframpe": in den ersten schutz_min (10) Minuten nach Start/Abtauung
+#     folgt der Offset dem VL nach oben (bis Ziel + 4). Danach gilt wieder die normale Regelung,
+#     ein Takt-Stopp im Heizbetrieb bleibt erlaubt (Taktende-Pfad unverändert).
+#   - Pfad 1b/2b (nach Warmwasser) senkt den Offset nicht mehr während der Rampe oder in den
+#     ersten 5 Min nach einer Offset-Änderung (Kickstart von Hand).
+#   - Standby-Wächter: greift nur, wenn das Wohnzimmer zu kalt ist (Winter 20 / nachts 19 °C,
+#     Übergang/Fastsommer 20 °C), wach_min 15 Min, mindestens 20 Min zwischen zwei Eingriffen.
+#   - Statistik: sensor.wp_letzte_laufzeit, sensor.wp_letzte_pause, sensor.wp_kompressorstarts_24h,
+#     sensor.wp_kompressorlaufzeit_24h, sensor.wp_warmwasserzeit_24h,
+#     sensor.wp_stillstand_heizbetrieb_24h, binary_sensor.wp_stillstand_heizbetrieb,
+#     counter.wp_kurzlaeufe_heute, counter.wp_waechter_heute, counter.wp_anlaufschutz_heute.
+#   - "Warmwasser jetzt": input_boolean.wp_ww_jetzt, input_number.wp_ww_jetzt_ziel,
+#     script.wp_warmwasser_jetzt (mit Temperatur-Dialog).
+#
+# EINRICHTUNG V4: input_boolean.wp_waechter EINMAL einschalten (kein "initial" mehr).
+#   Die alten UI-Automationen "Zirkulation Start" / "Zirkulation Stop nach 5 Minuten" löschen.
+#
+# Als Package speichern unter:
+#   /config/packages/wp_steuerung.yaml
+#
+# Voraussetzung in configuration.yaml:
+#   homeassistant:
+#     packages: !include_dir_named packages
+#
+# MODI (input_select.wp_modus):
+#   Übergang   : HA schaltet die WP selbst (Mo-Fr 07:00-17:00, Sa/So 08:00-18:00).
+#                Der Wochentimer IN der WP muss AUS sein!
+#   Fastsommer : HA schaltet die WP PV-gesteuert ein und aus.
+#   Winter     : 24 h Dauerbetrieb, nachts Offset -2, Pumpe nachts gedrosselt.
+#   Urlaub     : NEU. Start 10:00, Ende 19:00, KEIN Warmwasser, KEINE Legionellen-
+#                schaltung, Offset -2 -> 0, PV-Modus wie gewohnt.
+#   Aus/Sommer : keine Automatik
+#
+# NEU / GEÄNDERT in dieser Version (Nummern = Deine Änderungswünsche):
+#   1  Modus "Urlaub"
+#   2  Übergang schaltet über HA (Automation "WP Zeitsteuerung")
+#   3  Heizstab-Freigabe im Warmwasser ab 48 °C ("WP Warmwasser Heizstab")
+#   4  sensor.wp_betriebsstatus (+ input_text.wp_regelphase) für das Dashboard
+#   5  Modus-Empfehlung nach Wettervorhersage ("WP Modus Automatik", nur Telegram
+#      solange umschalten: false ist)
+#   6  sensor.wp_delta_t_ist / _soll / _abweichung
+#   7  Pumpe nachts gedrosselt im Winter ("WP Pumpe Nacht")
+#   8  Überhöhung (Offset hoch) außerhalb PV nur bei Hz < 36 oder Takt-Gefahr
+#   9  Fix: Offset sprang direkt nach Warmwasser auf -2 (Race-Condition) +
+#      Wächter, der eine eingeschlafene WP wieder anschiebt
+#   11/13 "WP Anlauframpe": VL-Soll folgt dem VL-Ist nach Start/Abtauung
+#   14 PV-Halteschwelle im Übergang von 2500 auf 2000 W
+#   Fix: t_offset_ab war '9:00' (ohne führende Null) => ab 10 Uhr galt der
+#        Text-Vergleich falsch. Jetzt '09:00'.
+#   Entfernt: sensor "WP Aussentemp Min 24h" (Modus Automatik nutzt jetzt die
+#             Wettervorhersage), input_select "initial" (sonst springt der Modus
+#             nach einem HA-Neustart zurück auf Übergang - im Urlaub fatal).
+#
+#   15 Winter: KALTE NACHT. Ab WP-Außentemperatur <= 4 °C (Log 05.11.) hält die WP
+#      mindestens ~34 Hz statt 19 Hz und taktet. Neu: Offset darf nachts bis +3
+#      angehoben werden (früher, mit Doppelschritt). Stoppt die WP zwischen 02:00 und
+#      07:00, bleibt sie bis 07:00 aus.
+#   18 Wächter (Anschieben einer stehenden WP) ist per input_boolean.wp_waechter
+#      abschaltbar, Standard AUS.
+#   16 sensor.wp_taupunkt_gewaechshaus / sensor.wp_taupunkt_wetter
+#   17 Wunsch-Warmwasser: input_datetime.wp_ww_wunsch (Uhrzeit, 00:00 = aus):
+#      1 h vorher prüfen, bei <= 40 °C auf 43 °C heizen (Heizstab oder WP).
+#   19 Legionellenschaltung endet bei > 61 °C seit 5 Min (vorher > 62 °C seit 10 Min).
+#   20 Urlaub: WP startet schon vor urlaub_ein, wenn PV Ø5min > urlaub_pv_start_w (2 kW).
+#   21 input_boolean.wp_warmwasser_aktiv: Warmwasser + Legionellenschaltung global ein/aus.
+#      Im Modus Urlaub gibt es NIE Warmwasser, egal wie der Schalter steht.
+#   22 PV-Abbau-Timeout (abbau_max_min): bleibt der Abbau stehen (VL dauerhaft über
+#      Soll + delta_abbau, z.B. WP auf Minimalfrequenz), wird der PV-Modus trotzdem beendet.
+#   23 Heizstab-Freigabe: ist_force war auskommentiert (=> Befehl bei jedem Lauf neu gesendet),
+#      Hysterese gegen das Flattern des 1-K-Fühlers um die Schwelle.
+#   24 Telegram: telegram_bot.send_message (Chat 35011269) statt notify.nils_telegram.
+#
+# EINRICHTUNG nach dem Einspielen:
+#   - input_boolean.wp_warmwasser_aktiv EINMAL EINSCHALTEN (neuer Helfer startet auf "aus";
+#     der Zustand bleibt danach über Neustarts erhalten). Aus = kein Warmwasser, keine Legionellen.
+#   - Wochentimer in der WP deaktivieren (Übergang wird jetzt von HA geschaltet).
+#   - Konfiguration jeder Automation steht oben im Block "variables".
+#   - input_boolean.wp_modus_auto = Hauptschalter der Modus-Empfehlung.
+#   - input_boolean.wp_anlauframpe einschalten (Standard: an).
+#
+# Geprüfte Entitäten:
+#   Dreiwegeventil: sensor.panasonic_heat_pump_main_threeway_valve_state
+#       Room = Heizbetrieb, Tank = Warmwasserbereitung
+#   Quiet Mode: select.panasonic_heat_pump_main_quiet_mode_level (Off, 1, 2, 3)
+#   Abtauung: binary_sensor.wp_abtauung_aktiv (deckt beide Varianten ab)
+#
+# WICHTIG:
+#   sensor.goodwe_pv_power in Watt, sensor.goodwe_battery_state_of_charge in %.
+#   Uhrzeiten in den Variablen immer 'HH:MM' mit führender Null (Textvergleich!).
+# ============================================================================
+
+input_select:
+  wp_modus:
+    name: WP Modus
+    options:
+      - "Aus"
+      - "Übergang"
+      - "Fastsommer"
+      - "Winter"
+      - "Sommer"
+      - "Urlaub"
+    icon: mdi:heat-pump
+
+input_boolean:
+  # Merker für "PV war hoch" (wird von den Optimierungs-Automationen gepflegt)
+  wp_pv_modus:
+    name: WP PV Modus
+    icon: mdi:solar-power
+
+  # Merker "Warmwasser gerade beendet": Offset bleibt auf Hoch, bis die WP
+  # wieder stabil läuft (oder 10 Min nach Kompressor-Aus nicht mehr startet)
+  wp_nach_ww:
+    name: WP nach Warmwasser
+    icon: mdi:water-boiler
+
+  # Hauptschalter der Modus-Empfehlung nach Wettervorhersage
+  wp_modus_auto:
+    name: WP Modus Automatik
+    icon: mdi:auto-fix
+
+  # Quiet Mode nach einer Abtauung: an = Stufen 3/2/1 mit den Dauern unten
+  wp_quiet_nach_abtauung:
+    name: WP Quiet Mode nach Abtauung
+    icon: mdi:volume-low
+
+  # Vereisungs-Bremse im Winter
+  wp_vereisung_bremse:
+    name: WP Vereisungs-Bremse
+    icon: mdi:snowflake-melt
+
+  # ΔT-Regelung
+  wp_pumpe_entlasten:
+    name: WP Pumpe entlasten (ΔT-Ziel angehoben)
+    icon: mdi:pump
+
+  # NEU: Anlauframpe ein/aus (Hauptschalter)
+  wp_anlauframpe:
+    name: WP Anlauframpe aktiv
+    icon: mdi:chart-bell-curve-cumulative
+    initial: true
+
+  # NEU: Merker "Anlauframpe läuft gerade" (von der Rampe gesetzt)
+  wp_rampe:
+    name: WP Anlauframpe läuft
+    icon: mdi:slope-uphill
+
+  # Standby-Wächter (V4): schiebt eine stehende WP nach wach_min Minuten wieder an (Offset hoch),
+  # aber NUR wenn das Wohnzimmer unter wach_raum_* liegt. Ist es warm genug, bleibt die WP so lange
+  # aus, wie sie will. Kein "initial": der Zustand bleibt über Neustarts erhalten (EINMAL einschalten).
+  wp_waechter:
+    name: WP Wächter (stehende WP anschieben)
+    icon: mdi:dog-service
+
+  # NEU (15): Kalt-Pause: WP wurde nachts bei Kälte absichtlich ausgeschaltet (bis 07:00).
+  # Wird von "WP Optimierung Winter" gesetzt und wieder gelöscht.
+  wp_kalt_pause:
+    name: WP Kalt-Pause (bis Morgen aus)
+    icon: mdi:snowflake-alert
+
+  # NEU (21): Warmwasser und Legionellenschaltung global ein/aus (an = erlaubt).
+  # Im Modus Urlaub gibt es unabhängig vom Schalter nie Warmwasser.
+  wp_warmwasser_aktiv:
+    name: WP Warmwasser aktiv
+    icon: mdi:water-boiler
+
+  # V4: "Warmwasser jetzt". An = die WP heizt SOFORT auf input_number.wp_ww_jetzt_ziel.
+  # Geht von selbst aus, wenn die Temperatur erreicht ist. Von Hand ausschalten = abbrechen.
+  # Mit Temperatur-Dialog: script.wp_warmwasser_jetzt (siehe unten).
+  wp_ww_jetzt:
+    name: Warmwasser jetzt
+    icon: mdi:water-boiler-alert
+
+input_text:
+  # NEU (17): Status des Wunsch-Warmwassers ('' = nichts aktiv, sonst Heizstab / WP)
+  wp_ww_wunsch_status:
+    name: WP Wunsch-Warmwasser Status
+    max: 40
+    icon: mdi:shower-head
+
+  # NEU: aktuelle Regelphase (wird von den Optimierungs-Automationen geschrieben)
+  wp_regelphase:
+    name: WP Regelphase
+    max: 80
+    icon: mdi:state-machine
+
+input_datetime:
+  # Hochregeln gesperrt bis zu diesem Zeitpunkt (nach jeder Hz-Absenkung)
+  wp_hz_sperre_bis:
+    name: WP Hz-Sperre bis
+    has_date: true
+    has_time: true
+    icon: mdi:timer-sand
+
+  # Wann der PV-Modus zuletzt endete bzw. im Abbau war
+  wp_pv_ende_um:
+    name: WP PV-Modus Ende
+    has_date: true
+    has_time: true
+    icon: mdi:weather-sunset-down
+
+  # NEU (17): Wunsch-Warmwasser. Uhrzeit, zu der das Wasser warm sein soll.
+  # 00:00 = kein Wunsch. Wird nach dem Termin automatisch wieder auf 00:00 gesetzt.
+  wp_ww_wunsch:
+    name: Wunsch Warmwasser (Uhrzeit)
+    has_date: false
+    has_time: true
+    icon: mdi:shower-head
+
+  # NEU (17): interner Zeitpunkt des Wunschs (Datum + Uhrzeit), wird automatisch gesetzt
+  wp_ww_wunsch_ziel:
+    name: Wunsch Warmwasser (Termin intern)
+    has_date: true
+    has_time: true
+    icon: mdi:calendar-clock
+
+  # NEU: Pumpen-Drosselung nachts ist bis dahin aufgehoben
+  wp_pumpe_sperre_bis:
+    name: WP Pumpen-Drosselung gesperrt bis
+    has_date: true
+    has_time: true
+    icon: mdi:timer-sand
+
+  # V4: Wann lief die Legionellen-Zirkulation (15 Min) zuletzt? Verhindert den Mehrfach-Trigger
+  # bei 59 °C: pro Legionellenlauf nur EINE Zirkulation (siehe Automation "Zirkulation Start").
+  wp_zirkulation_legio_letzter:
+    name: WP Zirkulation Legionellen zuletzt
+    has_date: true
+    has_time: true
+    icon: mdi:water-sync
+
+  # V4: Zeitpunkt des letzten Wächter-Eingriffs (Pause zwischen zwei Eingriffen)
+  wp_waechter_letzter:
+    name: WP Wächter zuletzt
+    has_date: true
+    has_time: true
+    icon: mdi:dog-service
+
+# V4: Tageszähler für die Auswertung (werden um 00:00 von "WP Statistik" zurückgesetzt)
+counter:
+  wp_kurzlaeufe_heute:
+    name: WP Kurzläufe heute (Kompressor < 10 Min)
+    initial: 0
+    restore: true
+    icon: mdi:repeat-once
+  wp_waechter_heute:
+    name: WP Wächter-Eingriffe heute
+    initial: 0
+    restore: true
+    icon: mdi:dog-service
+  wp_anlaufschutz_heute:
+    name: WP Anlaufschutz-Schritte heute
+    initial: 0
+    restore: true
+    icon: mdi:shield-sync
+
+# V4: "Warmwasser jetzt" mit Temperatur-Dialog. Auf dem Dashboard das Skript antippen:
+# die Wunschtemperatur wird abgefragt, danach startet die Warmwasserbereitung sofort.
+script:
+  wp_warmwasser_jetzt:
+    alias: Warmwasser jetzt
+    icon: mdi:water-boiler-alert
+    mode: single
+    fields:
+      temperatur:
+        name: Wunschtemperatur
+        description: Zieltemperatur des Warmwassers in °C
+        required: true
+        default: 50
+        example: "50"
+        selector:
+          number:
+            min: 30
+            max: 60
+            step: 1
+            unit_of_measurement: "°C"
+            mode: box
+    sequence:
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.wp_ww_jetzt_ziel
+        data:
+          value: "{{ temperatur }}"
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.wp_ww_jetzt
+
+# Dauer der Quiet-Stufen nach einer Abtauung (Minuten, 0 = Stufe überspringen).
+# Empfehlung zum Testen: 10 / 10 / 5
+input_number:
+  # V4: Zieltemperatur für "Warmwasser jetzt" (zuletzt verwendeter Wert)
+  wp_ww_jetzt_ziel:
+    name: Warmwasser jetzt - Ziel
+    min: 30
+    max: 60
+    step: 1
+    initial: 50
+    mode: box
+    unit_of_measurement: "°C"
+    icon: mdi:thermometer-water
+
+  wp_quiet_abtau_stufe3_min:
+    name: Quiet nach Abtauung - Stufe 3 (Min)
+    min: 0
+    max: 30
+    step: 1
+    mode: box
+    unit_of_measurement: min
+    icon: mdi:volume-low
+  wp_quiet_abtau_stufe2_min:
+    name: Quiet nach Abtauung - Stufe 2 (Min)
+    min: 0
+    max: 30
+    step: 1
+    mode: box
+    unit_of_measurement: min
+    icon: mdi:volume-low
+  wp_quiet_abtau_stufe1_min:
+    name: Quiet nach Abtauung - Stufe 1 (Min)
+    min: 0
+    max: 30
+    step: 1
+    mode: box
+    unit_of_measurement: min
+    icon: mdi:volume-low
+
+
+sensor:
+  # Gleitender Mittelwert der PV-Leistung über 15 Minuten
+  - platform: statistics
+    name: "PV Leistung Mittel 15min"
+    unique_id: pv_leistung_mittel_15min
+    entity_id: sensor.goodwe_pv_power
+    state_characteristic: mean
+    max_age:
+      minutes: 15
+    sampling_size: 1000
+    keep_last_sample: true
+
+  # PV-Leistung Mittel 5 min (Start im Modus Fastsommer)
+  - platform: statistics
+    name: "PV Leistung Mittel 5min"
+    unique_id: pv_leistung_mittel_5min
+    entity_id: sensor.goodwe_pv_power
+    state_characteristic: mean
+    max_age:
+      minutes: 5
+    sampling_size: 500
+    keep_last_sample: true
+
+  # WP-Leistungsaufnahme Mittel 15 min (zeitgewichtet)
+  - platform: statistics
+    name: "WP Leistung Mittel 15min"
+    unique_id: wp_leistung_mittel_15min
+    entity_id: sensor.panasonic_heat_pump_consumption
+    state_characteristic: average_step
+    max_age:
+      minutes: 15
+    sampling_size: 1000
+    keep_last_sample: true
+
+  # Abtauungen zählen (zur Auswertung)
+  - platform: history_stats
+    name: "WP Abtauungen 24h"
+    unique_id: wp_abtauungen_24h
+    entity_id: binary_sensor.wp_abtauung_aktiv
+    state: "on"
+    type: count
+    end: "{{ now() }}"
+    duration:
+      hours: 24
+
+  - platform: history_stats
+    name: "WP Abtauzeit 24h"
+    unique_id: wp_abtauzeit_24h
+    entity_id: binary_sensor.wp_abtauung_aktiv
+    state: "on"
+    type: time
+    end: "{{ now() }}"
+    duration:
+      hours: 24
+
+  # ---- V4 Statistik (gleitende 24 h) ----
+  # Kompressorstarts = Takte. Weniger ist besser.
+  - platform: history_stats
+    name: "WP Kompressorstarts 24h"
+    unique_id: wp_kompressorstarts_24h
+    entity_id: binary_sensor.wp_kompressor_aktiv
+    state: "on"
+    type: count
+    end: "{{ now() }}"
+    duration:
+      hours: 24
+
+  # Kompressor-Laufzeit in Stunden (inkl. Warmwasser)
+  - platform: history_stats
+    name: "WP Kompressorlaufzeit 24h"
+    unique_id: wp_kompressorlaufzeit_24h
+    entity_id: binary_sensor.wp_kompressor_aktiv
+    state: "on"
+    type: time
+    end: "{{ now() }}"
+    duration:
+      hours: 24
+
+  # Zeit mit Dreiwegeventil auf Tank (= Warmwasserbereitung), Stunden
+  - platform: history_stats
+    name: "WP Warmwasserzeit 24h"
+    unique_id: wp_warmwasserzeit_24h
+    entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+    state: "Tank"
+    type: time
+    end: "{{ now() }}"
+    duration:
+      hours: 24
+
+  # Stillstand im Heizbetrieb (WP an, Ventil Room, Kompressor aus, keine Abtauung), Stunden
+  - platform: history_stats
+    name: "WP Stillstand Heizbetrieb 24h"
+    unique_id: wp_stillstand_heizbetrieb_24h
+    entity_id: binary_sensor.wp_stillstand_heizbetrieb
+    state: "on"
+    type: time
+    end: "{{ now() }}"
+    duration:
+      hours: 24
+
+
+template:
+  # V4 Statistik pro Lauf: jeder Kompressorlauf bzw. jede Pause wird als Messpunkt festgehalten.
+  # Im History-Export hat man dann zu jedem Stopp/Start Dauer, VL-Abweichung, Offset usw.
+  - trigger:
+      - trigger: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        from: 'on'
+        to: 'off'
+    sensor:
+      - name: "WP Letzte Laufzeit"
+        unique_id: wp_letzte_laufzeit
+        unit_of_measurement: min
+        state_class: measurement
+        icon: mdi:timer-outline
+        state: >
+          {{ ((trigger.to_state.last_changed - trigger.from_state.last_changed).total_seconds() / 60) | round(1) }}
+        attributes:
+          vl_abweichung: "{{ states('sensor.wp_vl_abweichung') }}"
+          offset: "{{ states('number.panasonic_heat_pump_main_z1_heat_request_temp') }}"
+          ventil: "{{ states('sensor.panasonic_heat_pump_main_threeway_valve_state') }}"
+          nach_warmwasser: "{{ states('input_boolean.wp_nach_ww') }}"
+          abtauung: "{{ states('binary_sensor.wp_abtauung_aktiv') }}"
+          aussentemp: "{{ states('sensor.panasonic_heat_pump_main_outside_temp') }}"
+          regelphase: "{{ states('input_text.wp_regelphase') }}"
+  - trigger:
+      - trigger: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        from: 'off'
+        to: 'on'
+    sensor:
+      - name: "WP Letzte Pause"
+        unique_id: wp_letzte_pause
+        unit_of_measurement: min
+        state_class: measurement
+        icon: mdi:timer-pause-outline
+        state: >
+          {{ ((trigger.to_state.last_changed - trigger.from_state.last_changed).total_seconds() / 60) | round(1) }}
+        attributes:
+          vl_abweichung: "{{ states('sensor.wp_vl_abweichung') }}"
+          offset: "{{ states('number.panasonic_heat_pump_main_z1_heat_request_temp') }}"
+          ventil: "{{ states('sensor.panasonic_heat_pump_main_threeway_valve_state') }}"
+          raum: "{{ states('sensor.wohnzimmer_temperatur') }}"
+          aussentemp: "{{ states('sensor.panasonic_heat_pump_main_outside_temp') }}"
+          regelphase: "{{ states('input_text.wp_regelphase') }}"
+
+  - binary_sensor:
+      # Kompressor läuft (Frequenz > 0), mit kleiner Entprellung
+      - name: "WP Kompressor aktiv"
+        unique_id: wp_kompressor_aktiv
+        state: >
+          {{ states('sensor.panasonic_heat_pump_main_compressor_freq')
+             | float(0) > 10 }}
+        delay_on: "00:00:10"
+        delay_off: "00:00:20"
+
+      # V4: Stillstand im Heizbetrieb (für die Statistik "WP Stillstand Heizbetrieb 24h")
+      - name: "WP Stillstand Heizbetrieb"
+        unique_id: wp_stillstand_heizbetrieb
+        state: >
+          {{ is_state('switch.panasonic_heat_pump_main_heatpump_state', 'on')
+             and is_state('sensor.panasonic_heat_pump_main_threeway_valve_state', 'Room')
+             and is_state('binary_sensor.wp_kompressor_aktiv', 'off')
+             and is_state('binary_sensor.wp_abtauung_aktiv', 'off') }}
+
+      # Abtauung läuft (deckt binary_sensor- und switch-Variante ab)
+      - name: "WP Abtauung aktiv"
+        unique_id: wp_abtauung_aktiv
+        state: >
+          {{ is_state('binary_sensor.panasonic_heat_pump_main_defrosting_state', 'on')
+             or is_state('switch.panasonic_heat_pump_main_defrosting_state', 'on') }}
+
+      # Speicher > 61 °C seit 5 Min (Ende der Legionellenschaltung).
+      # Der Fühler hat 1 K Auflösung: "> 61" heißt in der Praxis 62 °C.
+      - name: "WP Legionellen Temperatur erreicht"
+        unique_id: wp_legionellen_temperatur_erreicht
+        state: >
+          {{ states('sensor.panasonic_heat_pump_main_dhw_temp') | float(0) > 60 }}
+        delay_on: "00:02:00"
+
+      # NEU (15): Kaltbetrieb. Ab WP-Außentemperatur (ganze Grad) <= 4 °C hält die WP laut
+      # Log 05.11. mindestens ~34 Hz (darüber 19 Hz). Hysterese: ein bei <= 4, aus bei >= 6.
+      # Dazwischen (5 °C) bleibt der letzte Zustand. Schwellen hier ändern.
+      - name: "WP Kaltbetrieb"
+        unique_id: wp_kaltbetrieb
+        state: >
+          {% set t = states('sensor.panasonic_heat_pump_main_outside_temp') | float(none) %}
+          {% if t is none %}{{ is_state('binary_sensor.wp_kaltbetrieb', 'on') }}
+          {% elif t <= 4 %}true
+          {% elif t >= 6 %}false
+          {% else %}{{ is_state('binary_sensor.wp_kaltbetrieb', 'on') }}{% endif %}
+        attributes:
+          wp_aussentemp: "{{ states('sensor.panasonic_heat_pump_main_outside_temp') }}"
+          gewaechshaus: "{{ states('sensor.gewachshaus_temperatur') }}"
+
+      # Vereisungsrisiko: Außentemp -3..+5 °C UND Luftfeuchte >= 80 %
+      - name: "WP Vereisungsrisiko"
+        unique_id: wp_vereisungsrisiko
+        state: >
+          {% set t = states('sensor.panasonic_heat_pump_main_outside_temp') | float(none) %}
+          {% set rh = states('sensor.kassel_calden_airport_luftfeuchtigkeit') | float(none) %}
+          {{ t is not none and -3 <= t <= 5 and (rh is none or rh >= 80) }}
+        delay_on: "00:10:00"
+        delay_off: "00:10:00"
+        attributes:
+          temperatur: "{{ states('sensor.panasonic_heat_pump_main_outside_temp') }}"
+          luftfeuchte: "{{ states('sensor.kassel_calden_airport_luftfeuchtigkeit') }}"
+          taupunkt: "{{ states('sensor.kassel_calden_airport_taupunkt') }}"
+
+  - sensor:
+      # NEU (16): Taupunkt aus dem Gewächshaus-Sensor (Nordwand, Magnus-Formel)
+      - name: "WP Taupunkt Gewaechshaus"
+        unique_id: wp_taupunkt_gewaechshaus
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state_class: measurement
+        icon: mdi:water-thermometer
+        availability: >
+          {{ states('sensor.gewachshaus_temperatur') | is_number
+             and states('sensor.gewachshaus_luftfeuchtigkeit') | float(0) > 0 }}
+        state: >
+          {% set t = states('sensor.gewachshaus_temperatur') | float(0) %}
+          {% set rh = [states('sensor.gewachshaus_luftfeuchtigkeit') | float(0), 100] | min %}
+          {% set a = 17.62 %}{% set b = 243.12 %}
+          {% if rh <= 0 %}unknown{% else %}
+            {% set g = (rh / 100) | log + a * t / (b + t) %}
+            {{ (b * g / (a - g)) | round(1) }}
+          {% endif %}
+        attributes:
+          temperatur: "{{ states('sensor.gewachshaus_temperatur') }}"
+          luftfeuchte: "{{ states('sensor.gewachshaus_luftfeuchtigkeit') }}"
+          abstand_k: >
+            {{ (states('sensor.gewachshaus_temperatur') | float(0)
+                - states('sensor.wp_taupunkt_gewaechshaus') | float(0)) | round(1) }}
+
+      # NEU (16): Taupunkt aus der Wetter-Integration (weather.forecast_home, Magnus-Formel)
+      - name: "WP Taupunkt Wetter"
+        unique_id: wp_taupunkt_wetter
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state_class: measurement
+        icon: mdi:water-thermometer-outline
+        availability: >
+          {{ state_attr('weather.forecast_home', 'temperature') is number
+             and state_attr('weather.forecast_home', 'humidity') is number
+             and state_attr('weather.forecast_home', 'humidity') | float(0) > 0 }}
+        state: >
+          {% set t = state_attr('weather.forecast_home', 'temperature') | float(0) %}
+          {% set rh = [state_attr('weather.forecast_home', 'humidity') | float(0), 100] | min %}
+          {% set a = 17.62 %}{% set b = 243.12 %}
+          {% if rh <= 0 %}unknown{% else %}
+            {% set g = (rh / 100) | log + a * t / (b + t) %}
+            {{ (b * g / (a - g)) | round(1) }}
+          {% endif %}
+        attributes:
+          temperatur: "{{ state_attr('weather.forecast_home', 'temperature') }}"
+          luftfeuchte: "{{ state_attr('weather.forecast_home', 'humidity') }}"
+          taupunkt_laut_integration: "{{ state_attr('weather.forecast_home', 'dew_point') }}"
+          abstand_k: >
+            {{ (state_attr('weather.forecast_home', 'temperature') | float(0)
+                - states('sensor.wp_taupunkt_wetter') | float(0)) | round(1) }}
+
+      # NEU (6): ΔT Ist = Vorlauf - Rücklauf
+      - name: "WP Delta T Ist"
+        unique_id: wp_delta_t_ist
+        unit_of_measurement: "K"
+        state_class: measurement
+        icon: mdi:thermometer-lines
+        availability: >
+          {{ states('sensor.panasonic_heat_pump_main_main_outlet_temp') | is_number
+             and states('sensor.panasonic_heat_pump_main_main_inlet_temp') | is_number }}
+        state: >
+          {{ (states('sensor.panasonic_heat_pump_main_main_outlet_temp') | float(0)
+              - states('sensor.panasonic_heat_pump_main_main_inlet_temp') | float(0)) | round(2) }}
+
+      # NEU (6): ΔT Soll = eingestelltes Ziel der WP (number.…_heat_delta)
+      - name: "WP Delta T Soll"
+        unique_id: wp_delta_t_soll
+        unit_of_measurement: "K"
+        state_class: measurement
+        icon: mdi:thermometer-check
+        availability: "{{ states('number.panasonic_heat_pump_main_heat_delta') | is_number }}"
+        state: "{{ states('number.panasonic_heat_pump_main_heat_delta') | float(0) }}"
+
+      # NEU (6): ΔT Ist - ΔT Soll (positiv = Spreizung größer als Ziel)
+      - name: "WP Delta T Abweichung"
+        unique_id: wp_delta_t_abweichung
+        unit_of_measurement: "K"
+        state_class: measurement
+        icon: mdi:plus-minus-variant
+        availability: >
+          {{ states('sensor.wp_delta_t_ist') | is_number
+             and states('sensor.wp_delta_t_soll') | is_number }}
+        state: >
+          {{ (states('sensor.wp_delta_t_ist') | float(0)
+              - states('sensor.wp_delta_t_soll') | float(0)) | round(2) }}
+
+      # NEU: VL Ist - VL Soll (das "delta" der Regelung)
+      - name: "WP VL Abweichung"
+        unique_id: wp_vl_abweichung
+        unit_of_measurement: "K"
+        state_class: measurement
+        icon: mdi:plus-minus-variant
+        availability: >
+          {{ states('sensor.panasonic_heat_pump_main_main_outlet_temp') | is_number
+             and states('sensor.panasonic_heat_pump_main_main_target_temp') | is_number }}
+        state: >
+          {{ (states('sensor.panasonic_heat_pump_main_main_outlet_temp') | float(0)
+              - states('sensor.panasonic_heat_pump_main_main_target_temp') | float(0)) | round(2) }}
+
+      # NEU (4): Betriebsstatus fürs Dashboard
+      - name: "WP Betriebsstatus"
+        unique_id: wp_betriebsstatus
+        icon: >
+          {% set s = states('sensor.wp_betriebsstatus') %}
+          {% if s == 'Warmwasser' %}mdi:water-boiler
+          {% elif s == 'Abtauung' %}mdi:snowflake-melt
+          {% elif s.startswith('PV') or 'PV-Modus' in s %}mdi:solar-power
+          {% elif s == 'WP aus' or s == 'Automatik aus' %}mdi:power-off
+          {% elif 'Rampe' in s %}mdi:slope-uphill
+          {% else %}mdi:heat-pump{% endif %}
+        state: >
+          {% set modus = states('input_select.wp_modus') %}
+          {% if modus in ['Aus', 'Sommer'] %}Automatik aus
+          {% elif is_state('switch.panasonic_heat_pump_main_heatpump_state', 'off') %}WP aus
+          {% elif is_state('sensor.panasonic_heat_pump_main_threeway_valve_state', 'Tank') %}Warmwasser
+          {% elif is_state('binary_sensor.wp_abtauung_aktiv', 'on') %}Abtauung
+          {% elif is_state('binary_sensor.wp_kompressor_aktiv', 'off') %}Standby (Kompressor aus)
+          {% else %}{{ states('input_text.wp_regelphase') }}{% endif %}
+        attributes:
+          modus: "{{ states('input_select.wp_modus') }}"
+          regelphase: "{{ states('input_text.wp_regelphase') }}"
+          offset: "{{ states('number.panasonic_heat_pump_main_z1_heat_request_temp') }}"
+          frequenz: "{{ states('sensor.panasonic_heat_pump_main_compressor_freq') }}"
+          vl_ist: "{{ states('sensor.panasonic_heat_pump_main_main_outlet_temp') }}"
+          vl_soll: "{{ states('sensor.panasonic_heat_pump_main_main_target_temp') }}"
+          delta_t_ist: "{{ states('sensor.wp_delta_t_ist') }}"
+          delta_t_soll: "{{ states('sensor.wp_delta_t_soll') }}"
+          anlauframpe: "{{ states('input_boolean.wp_rampe') }}"
+
+
+automation:
+
+  # --------------------------------------------------------------------------
+  # ZEITSTEUERUNG (Übergang + Urlaub)                                  (Punkt 1, 2)
+  #
+  # Übergang: Mo-Fr 07:00 ein / 17:00 aus, Sa+So 08:00 ein / 18:00 aus.
+  # Urlaub:   täglich urlaub_ein / urlaub_aus (aktuell 09:00 / 17:00). Fällt das Wohnzimmer
+  #           unter raum_min_urlaub, startet die WP zwischen 06:00 und Ende trotzdem.
+  #           NEU (20): Liegt PV Ø5min über urlaub_pv_start_w, startet die WP ebenfalls
+  #           schon vor urlaub_ein (frühestens 06:00).
+  # Geschaltet wird nur zur Minute des Zeitpunkts (und beim Modus-Wechsel bzw.
+  # HA-Start zum Abgleich). Schaltest Du die WP zwischendurch von Hand aus,
+  # bleibt sie bis zum nächsten Zeitpunkt aus.
+  # Vor dem Ausschalten wartet die Automation bis zu 15 Min auf Warmwasser/Abtauung.
+  # --------------------------------------------------------------------------
+  - alias: "WP Zeitsteuerung"
+    id: wp_zeitsteuerung
+    description: >
+      Schaltet die WP in den Modi Übergang und Urlaub zu festen Zeiten ein und aus.
+    mode: single
+    max_exceeded: silent
+    triggers:
+      - trigger: time_pattern
+        minutes: /1
+        id: tick
+      - trigger: state
+        entity_id: input_select.wp_modus
+        id: sync
+      - trigger: homeassistant
+        event: start
+        id: sync
+    conditions:
+      - condition: template
+        value_template: "{{ states('input_select.wp_modus') in ['Übergang', 'Urlaub'] }}"
+    variables:
+      # ============================ KONFIGURATION ============================
+      uebergang_ein_werktag: '06:15'
+      uebergang_aus_werktag: '21:00'
+      uebergang_ein_wochenende: '07:30'
+      uebergang_aus_wochenende: '22:00'
+      urlaub_ein: '09:00'
+      urlaub_aus: '16:30'
+      raum_min_urlaub: 15.0      # Urlaub: darunter startet die WP auch früher (°C Wohnzimmer)
+      urlaub_pv_start_w: 1500    # Urlaub: PV Ø5min darüber => WP startet auch vor urlaub_ein (W)
+      offset_start: -2           # Offset beim Einschalten und nach dem Ausschalten
+      aus_warte_min: 15          # so lange auf Warmwasser/Abtauung warten, bevor ausgeschaltet wird
+
+      # ============================ BERECHNUNG ===============================
+      jetzt: "{{ now().strftime('%H:%M') }}"
+      urlaub: "{{ is_state('input_select.wp_modus', 'Urlaub') }}"
+      wochenende: "{{ now().weekday() >= 5 }}"
+      t_ein: >
+        {{ urlaub_ein if urlaub else (uebergang_ein_wochenende if wochenende else uebergang_ein_werktag) }}
+      t_aus: >
+        {{ urlaub_aus if urlaub else (uebergang_aus_wochenende if wochenende else uebergang_aus_werktag) }}
+      im_fenster: "{{ t_ein <= jetzt < t_aus }}"
+      ist_an: "{{ is_state('switch.panasonic_heat_pump_main_heatpump_state', 'on') }}"
+      raum: "{{ states('sensor.wohnzimmer_temperatur') | float(none) }}"
+      raum_kalt: >
+        {{ urlaub and raum is not none and raum < raum_min_urlaub
+           and '06:00' <= jetzt < t_aus }}
+      pv_kurz: "{{ states('sensor.pv_leistung_mittel_5min') | float(0) }}"
+      pv_start: >
+        {{ urlaub and pv_kurz > urlaub_pv_start_w and '06:00' <= jetzt < t_ein }}
+      soll_an: "{{ im_fenster or raum_kalt or pv_start }}"
+      ein_jetzt: "{{ trigger.id == 'tick' and (jetzt == t_ein or raum_kalt or pv_start) }}"
+      aus_jetzt: "{{ trigger.id == 'tick' and jetzt == t_aus }}"
+    actions:
+      - choose:
+          # Einschalten
+          - conditions:
+              - condition: template
+                value_template: >
+                  {{ not ist_an and
+                     ((trigger.id == 'tick' and ein_jetzt)
+                      or (trigger.id == 'sync' and soll_an)) }}
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                data:
+                  value: '{{ offset_start }}'
+              - action: switch.turn_on
+                target:
+                  entity_id: switch.panasonic_heat_pump_main_heatpump_state
+
+          # Ausschalten (zum Zeitpunkt, oder beim Abgleich außerhalb des Fensters)
+          - conditions:
+              - condition: template
+                value_template: >
+                  {{ ist_an and
+                     ((trigger.id == 'tick' and aus_jetzt)
+                      or (trigger.id == 'sync' and not soll_an)) }}
+            sequence:
+              - wait_template: >
+                  {{ is_state('sensor.panasonic_heat_pump_main_threeway_valve_state', 'Room')
+                     and is_state('binary_sensor.wp_abtauung_aktiv', 'off') }}
+                timeout:
+                  minutes: "{{ aus_warte_min }}"
+                continue_on_timeout: true
+              - action: switch.turn_off
+                target:
+                  entity_id: switch.panasonic_heat_pump_main_heatpump_state
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                data:
+                  value: '{{ offset_start }}'
+              - action: input_boolean.turn_off
+                target:
+                  entity_id:
+                    - input_boolean.wp_pv_modus
+                    - input_boolean.wp_nach_ww
+                    - input_boolean.wp_rampe
+
+  # --------------------------------------------------------------------------
+  # FASTSOMMER 1/2: Ein-/Ausschalten der WP durch Home Assistant
+  # --------------------------------------------------------------------------
+  - alias: "WP Fastsommer Ein/Aus"
+    id: wp_fastsommer_ein_aus
+    description: >
+      Schaltet die WP im Modus Fastsommer ein (PV, Uhrzeit oder Raumtemperatur)
+      und aus (nach t_aus_ab, wenn PV Ø15min <= WP-Leistung Ø15min).
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: /2
+        id: tick
+      - trigger: state
+        entity_id: input_select.wp_modus
+        to: Fastsommer
+        id: modus
+    conditions:
+      - condition: state
+        entity_id: input_select.wp_modus
+        state: Fastsommer
+    variables:
+      # ============================ KONFIGURATION ============================
+      # Uhrzeiten immer 'HH:MM' mit führender Null (Textvergleich!)
+      t_start_frueh: '06:00'     # nie vor dieser Zeit starten
+      t_start_spaet: '09:00'     # spätestens ab hier starten (auch ohne PV)
+      t_kein_start_ab: '16:30'   # ab hier kein Start mehr
+      t_aus_ab: '16:30'          # ab hier darf die PV-Regel ausschalten
+      t_hart_aus: '19:00'        # spätestens hier wird ausgeschaltet
+
+      pv_start_w: 1300           # Start wenn PV Ø5min darüber
+      raum_start_min: 18       # Start wenn Wohnzimmer darunter (Komfort-Sicherung)
+      offset_start: -2           # Offset beim Start und nach dem Ausschalten
+
+      # ============================ BERECHNUNG ===============================
+      jetzt: "{{ now().strftime('%H:%M') }}"
+      ist_an: "{{ is_state('switch.panasonic_heat_pump_main_heatpump_state', 'on') }}"
+      pv_kurz: "{{ states('sensor.pv_leistung_mittel_5min') | float(0) }}"
+      pv_mittel: "{{ states('sensor.pv_leistung_mittel_15min') | float(0) }}"
+      wp_mittel: "{{ states('sensor.wp_leistung_mittel_15min') | float(0) }}"
+      raum: "{{ states('sensor.wohnzimmer_temperatur') | float(none) }}"
+      start_ok: >-
+        {{ t_start_frueh <= jetzt < t_kein_start_ab
+           and (pv_kurz > pv_start_w
+                or jetzt >= t_start_spaet
+                or (raum is not none and raum < raum_start_min)) }}
+      stop_ok: "{{ jetzt >= t_aus_ab and pv_mittel <= wp_mittel }}"
+      hart_aus: "{{ jetzt >= t_hart_aus or jetzt < t_start_frueh }}"
+
+    actions:
+      - choose:
+          # A) Harte Sicherung: nachts / nach t_hart_aus immer aus
+          - conditions:
+              - condition: template
+                value_template: "{{ ist_an and hart_aus }}"
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+            sequence:
+              - action: switch.turn_off
+                target:
+                  entity_id: switch.panasonic_heat_pump_main_heatpump_state
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                data:
+                  value: '{{ offset_start }}'
+
+          # B) Ausschalten: nach t_aus_ab, PV Ø15min <= WP Ø15min
+          - conditions:
+              - condition: template
+                value_template: "{{ ist_an and stop_ok }}"
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+            sequence:
+              - action: switch.turn_off
+                target:
+                  entity_id: switch.panasonic_heat_pump_main_heatpump_state
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                data:
+                  value: '{{ offset_start }}'
+
+          # C) Einschalten
+          - conditions:
+              - condition: template
+                value_template: "{{ not ist_an and start_ok }}"
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                data:
+                  value: '{{ offset_start }}'
+              - action: switch.turn_on
+                target:
+                  entity_id: switch.panasonic_heat_pump_main_heatpump_state
+
+
+
+  # --------------------------------------------------------------------------
+  # OPTIMIERUNG ÜBERGANG / FASTSOMMER / URLAUB
+  #
+  # Eine gemeinsame Regelung für die drei "Tag-Modi". Die Werte je Modus stehen
+  # in der Tabelle "cfg" unten (Übergang | Fastsommer | Urlaub nebeneinander).
+  # Fenster = die WP ist eingeschaltet (Ein/Aus macht "WP Zeitsteuerung" bzw.
+  # "WP Fastsommer Ein/Aus").
+  #
+  # Alle Regeln laufen über EINE zentrale Schritt-Berechnung (-1 / 0 / +1).
+  # Neu gegenüber der alten Version:
+  #   * Fix: Nach-WW-Merker wurde im selben Tick wie das WW-Ende sofort wieder
+  #     gelöscht => Offset sprang auf -2, WP schlief ein (Log 03.11. 13:24).
+  #   * Wächter: steht der Kompressor wach_min Minuten im Heizbetrieb still, wird
+  #     der Offset so weit angehoben, dass VL_soll = VL_ist + wach_gap liegt
+  #     (die WP startet bei ca. 3 K Abstand).
+  #   * Überhöhung (Offset +1 im Normalbetrieb) nur bei Hz < ueberhoehung_hz_max
+  #     ODER wenn die WP sonst abschaltet (delta >= takt_delta).
+  #   * Pausiert, solange die Anlauframpe läuft.
+  #   * Schreibt input_text.wp_regelphase (Dashboard-Anzeige).
+  # --------------------------------------------------------------------------
+  - alias: "WP Optimierung"
+    id: wp_optimierung
+    description: >
+      VL-Offset-Regelung (+1 / 0 / -1 pro Lauf), Hz-Rückführung, Wächter,
+      PV-Modus und Warmwasser für die Modi Übergang, Fastsommer und Urlaub.
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: time_pattern
+        minutes: /2
+        id: nachziehen
+      - trigger: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        from: 'on'
+        to: 'off'
+        id: kompressor_aus
+      - trigger: state
+        entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+        from: Tank
+        to: Room
+        id: ww_ende
+    conditions:
+      - condition: template
+        value_template: "{{ states('input_select.wp_modus') in ['Übergang', 'Fastsommer', 'Urlaub'] }}"
+    variables:
+      # ============================ KONFIGURATION ============================
+      # --- LESEHILFE: delta = VL_ist - VL_soll (in Kelvin) ---------------------
+      #   delta > 0 : VL_ist liegt ÜBER VL_soll (WP ist "voraus", hat Reserve)
+      #   delta < 0 : VL_ist liegt UNTER VL_soll (WP schafft den Soll noch nicht)
+      #   ERHÖHEN-Schwelle : Offset +1, wenn delta GRÖSSER (bzw. gleich) der Schwelle ist.
+      #   ABSENKEN-Schwelle: Offset -1, wenn delta KLEINER der Schwelle ist.
+      # Pro 2-Min-Tick höchstens ein Schritt. Ein Schritt verschiebt VL_soll um ca. 1 K.
+      # Erhöhen-Schwelle immer mindestens ~1 K ÜBER der Absenken-Schwelle halten.
+      # Sicherheitsgrenze: bei delta > ca. +2 K über 3 Min schaltet die WP ab (Takt).
+      # Uhrzeiten immer 'HH:MM' mit führender Null + Anführungszeichen (Textvergleich!).
+      # '24:00' = "nie" (Vergleich jetzt >= '24:00' ist immer falsch).
+      cfg:
+        Übergang:
+          t_offset_ab: '09:00'      # ab hier: Mindest-Offset offset_ab_10_min + schnelleres Nachziehen
+          t_abschalt: '17:00'       # Stoppt der Kompressor NACH dieser Zeit => WP ganz aus
+          t_ww: '13:15'             # Warmwasser-Fallback: ab hier WW starten, auch ohne PV
+          t_ww_spaetestens: '15:00' # nach dieser Zeit keine WW-Bereitung mehr starten
+          ww_aktiv: true
+          vl_max: 39
+          offset_max: 3             # Obergrenze im Normalbetrieb (ohne PV-Modus)
+          offset_vor_10_min: -2     # Untergrenze VOR t_offset_ab
+          offset_ab_10_min: 0       # Untergrenze AB t_offset_ab
+          offset_ab_10_weich_max: 2 # bis hier greift delta_ab_10 (schnell)
+          offset_pv_ziel: 5         # Ziel-Offset im PV-Modus
+          offset_abbau_ziel: 0
+          offset_nach_takt: -2      # Offset nach Taktende (WP aus)
+          offset_nach_ww: 3         # Offset direkt nach Warmwasser-Ende
+          delta_normal: 1.7         # ERHÖHEN im Normalbetrieb
+          delta_ab_10: 0.7          # ERHÖHEN ab t_offset_ab (bis offset_ab_10_weich_max)
+          delta_runter: -0.4        # ABSENKEN im Normalbetrieb
+          delta_pv: -1.5            # ERHÖHEN im PV-Modus
+          delta_runter_pv: -2     # ABSENKEN im PV-Modus
+          delta_abbau: 0.9          # ABSENKEN im PV-Abbau
+          ueberschwinger_k: 2       # Taktende: Reset nur wenn delta beim Stopp >= 2
+          nach_ww_warte_min: 10
+          ueberhoehung_hz_max: 36   # (8) Überhöhung nur wenn Hz darunter ...
+          takt_delta: 1.8           # ... ODER delta mindestens so groß (WP geht sonst aus)
+          hz_ziel: 25               # Hz-Rückführung: darüber = "läuft zu schnell"
+          hz_delta_min: -0.3
+          hz_laufzeit_min: 25
+          hz_sperre_min: 15
+          wach_min: 15              # V4: Kompressor so lange aus => Wächter prüft (nur mit Raumbedingung!)
+          wach_gap: 4.0             # Wächter: VL_soll = VL_ist + wach_gap (WP startet ab ca. 3 K)
+          wach_offset_max: 3        # Wächter hebt den Offset höchstens bis hier
+          wach_raum_max: 20.0       # V4: Wächter NUR wenn Wohnzimmer darunter (°C). Ist es wärmer, darf die WP
+                                    #   so lange still stehen, wie sie will (wenig Takte).
+          pv_schwelle_w: 3500       # PV-Modus EINSTIEG (PV Ø15min darüber)
+          pv_halte_w: 2000          # (14) PV-Modus HALTEN (war 2500; muss < pv_schwelle_w sein)
+          pv_sperre_min: 45
+          pv_ende_vor_sonnenuntergang_min: 45
+          pv_ww_schwelle_w: 4500
+          batt_ww_min: 50
+          ww_temp_min: 45
+          ww_ziel_basis: 51
+          ww_ziel_max: 55
+          ww_stunde_ref: 13
+          ww_modus: Heat+DHW
+          ww_modus_danach: 'Heat only'
+        Fastsommer:
+          t_offset_ab: '09:00'
+          t_abschalt: '24:00'       # Ausschalten macht "WP Fastsommer Ein/Aus"
+          t_ww: '13:15'
+          t_ww_spaetestens: '15:00'
+          ww_aktiv: true
+          vl_max: 39
+          offset_max: 4
+          offset_vor_10_min: -2
+          offset_ab_10_min: 0
+          offset_ab_10_weich_max: 2
+          offset_pv_ziel: 5
+          offset_abbau_ziel: 0
+          offset_nach_takt: -2
+          offset_nach_ww: 3
+          delta_normal: 1.4
+          delta_ab_10: 0.7
+          delta_runter: -0.2
+          delta_pv: -1.5
+          delta_runter_pv: -2
+          delta_abbau: 0.9
+          ueberschwinger_k: 2
+          nach_ww_warte_min: 10
+          ueberhoehung_hz_max: 36
+          takt_delta: 1.8
+          hz_ziel: 25
+          hz_delta_min: -0.3
+          hz_laufzeit_min: 25
+          hz_sperre_min: 15
+          wach_min: 15
+          wach_gap: 4.0
+          wach_offset_max: 3
+          wach_raum_max: 20.0
+          pv_schwelle_w: 3000
+          pv_halte_w: 2000
+          pv_sperre_min: 45
+          pv_ende_vor_sonnenuntergang_min: 45
+          pv_ww_schwelle_w: 5000
+          batt_ww_min: 50
+          ww_temp_min: 45
+          ww_ziel_basis: 51
+          ww_ziel_max: 55
+          ww_stunde_ref: 13
+          ww_modus: Heat+DHW
+          ww_modus_danach: 'Heat only'
+        Urlaub:
+          # Wie Übergang, aber: kein Warmwasser, Offset im Normalbetrieb höchstens 0,
+          # t_offset_ab = Startzeit (Urlaub-Start 10:00 siehe "WP Zeitsteuerung").
+          t_offset_ab: '09:00'
+          t_abschalt: '24:00'       # Ende 19:00 macht "WP Zeitsteuerung"
+          t_ww: '24:00'
+          t_ww_spaetestens: '00:00'
+          ww_aktiv: false
+          vl_max: 39
+          offset_max: 2             # "moduliert hoch bis Offset 0" - darüber nur im PV-Modus
+          offset_vor_10_min: -2
+          offset_ab_10_min: 0
+          offset_ab_10_weich_max: 0
+          offset_pv_ziel: 5
+          offset_abbau_ziel: 0
+          offset_nach_takt: -2
+          offset_nach_ww: 0
+          delta_normal: 1.7
+          delta_ab_10: 0.7
+          delta_runter: -0.4
+          delta_pv: -0.5
+          delta_runter_pv: -2
+          delta_abbau: 0.9
+          ueberschwinger_k: 2
+          nach_ww_warte_min: 10
+          ueberhoehung_hz_max: 36
+          takt_delta: 1.8
+          hz_ziel: 25
+          hz_delta_min: -0.3
+          hz_laufzeit_min: 25
+          hz_sperre_min: 15
+          wach_min: 15              # Urlaub: nicht hektisch anschieben ...
+          wach_gap: 4.0
+          wach_offset_max: 1
+          wach_raum_max: 17         # ... und nur wenn das Haus wirklich zu kalt wird
+          pv_schwelle_w: 3500
+          pv_halte_w: 2000
+          pv_sperre_min: 45
+          pv_ende_vor_sonnenuntergang_min: 45
+          pv_ww_schwelle_w: 99999
+          batt_ww_min: 100
+          ww_temp_min: 0
+          ww_ziel_basis: 51
+          ww_ziel_max: 55
+          ww_stunde_ref: 13
+          ww_modus: Heat+DHW
+          ww_modus_danach: 'Heat only'
+
+      offset_boden: -2          # tiefster "normaler" Offset; darunter nur die Anlauframpe
+      wach_pause_min: 20        # V4: nach einem Wächter-Eingriff so lange kein weiterer
+      abbau_max_min: 60         # PV-Abbau höchstens so lange; danach wird der PV-Modus beendet,
+                                #   auch wenn der Offset noch nicht abgesenkt ist (Abbau steht sonst
+                                #   still, solange delta >= delta_abbau, z.B. WP auf Minimal-Hz)
+
+      # ============================ BERECHNUNG ===============================
+      modus: "{{ states('input_select.wp_modus') }}"
+      c: "{{ cfg[modus] }}"
+      urlaub: "{{ modus == 'Urlaub' }}"
+      # Warmwasser nur wenn der globale Schalter an ist, im Urlaub nie
+      ww_erlaubt: "{{ is_state('input_boolean.wp_warmwasser_aktiv', 'on') and not urlaub }}"
+      jetzt: "{{ now().strftime('%H:%M') }}"
+      vl_ist: >
+        {{ states('sensor.panasonic_heat_pump_main_main_outlet_temp') | float(none) }}
+      vl_soll: >
+        {{ states('sensor.panasonic_heat_pump_main_main_target_temp') | float(none) }}
+      offset: >
+        {{ states('number.panasonic_heat_pump_main_z1_heat_request_temp') | float(none) }}
+      pv_mittel: "{{ states('sensor.pv_leistung_mittel_15min') | float(0) }}"
+      batt_soc: "{{ states('sensor.goodwe_battery_state_of_charge') | float(0) }}"
+      raum: "{{ states('sensor.wohnzimmer_temperatur') | float(none) }}"
+      # V4: Alter der letzten Offset-Änderung (Min) und Wächter-Pause
+      offset_alter_min: >
+        {{ (now() - states.number.panasonic_heat_pump_main_z1_heat_request_temp.last_changed).total_seconds() / 60 }}
+      waechter_ok: >
+        {{ now().timestamp() - (state_attr('input_datetime.wp_waechter_letzter', 'timestamp') | float(0))
+           > wach_pause_min * 60 }}
+      ww_ziel_temp: >
+        {{ [c.ww_ziel_basis + ([c.ww_stunde_ref - now().hour, 0] | max), c.ww_ziel_max] | min }}
+      delta: >
+        {{ (vl_ist - vl_soll) if (vl_ist is not none and vl_soll is not none) else none }}
+      ist_an: "{{ is_state('switch.panasonic_heat_pump_main_heatpump_state', 'on') }}"
+      im_fenster: "{{ ist_an }}"
+      ab_10: "{{ jetzt >= c.t_offset_ab }}"
+      # Anlauframpe läuft (mit Zeitlimit, falls sie abgebrochen wurde)
+      rampe_flag: "{{ is_state('input_boolean.wp_rampe', 'on') }}"
+      rampe: >
+        {{ rampe_flag and (now() - states.input_boolean.wp_rampe.last_changed).total_seconds() < 3000 }}
+      # --- PV-Modus-Entscheidung (Hysterese + Wiedereinstiegs-Sperre + Sonnenuntergang) ---
+      pv_latch: "{{ is_state('input_boolean.wp_pv_modus', 'on') }}"
+      sonne_ende: >
+        {% set ts = as_timestamp(states('sensor.sun_next_setting'), none) %}
+        {{ c.pv_ende_vor_sonnenuntergang_min > 0 and ts is not none
+           and 0 < (ts - now().timestamp()) < c.pv_ende_vor_sonnenuntergang_min * 60 }}
+      pv_ende_ts: "{{ state_attr('input_datetime.wp_pv_ende_um', 'timestamp') | float(0) }}"
+      pv_gesperrt: "{{ now().timestamp() < pv_ende_ts + c.pv_sperre_min * 60 }}"
+      pv_im_abbau: "{{ pv_latch and (now().timestamp() - pv_ende_ts) < 300 }}"
+      pv_hoch: >
+        {{ not sonne_ende and (
+             (pv_latch and not pv_im_abbau and pv_mittel > c.pv_halte_w)
+             or (pv_mittel > c.pv_schwelle_w and not pv_gesperrt)
+           ) }}
+      nach_ww: "{{ is_state('input_boolean.wp_nach_ww', 'on') }}"
+      untergrenze: "{{ c.offset_ab_10_min if ab_10 else c.offset_vor_10_min }}"
+      abbau_ziel: "{{ [c.offset_abbau_ziel, untergrenze] | max }}"
+      regelmodus: >-
+        {% if pv_hoch %}pv{% elif pv_latch %}abbau{% else %}normal{% endif %}
+      # Seit wann läuft der Abbau? (Regelphase enthält "PV-Abbau", last_changed = Beginn)
+      abbau_min: >
+        {{ ((now() - states.input_text.wp_regelphase.last_changed).total_seconds() / 60)
+           if 'PV-Abbau' in states('input_text.wp_regelphase') else 0 }}
+      abbau_zu_lang: "{{ regelmodus == 'abbau' and abbau_min >= abbau_max_min }}"
+      # --- Hz-Rückführung ---
+      hz: "{{ states('sensor.panasonic_heat_pump_main_compressor_freq') | float(0) }}"
+      kompressor_min: >
+        {{ ((now() - states.binary_sensor.wp_kompressor_aktiv.last_changed).total_seconds() / 60)
+           if is_state('binary_sensor.wp_kompressor_aktiv', 'on') else 0 }}
+      hz_sperre: >
+        {{ now().timestamp() < (state_attr('input_datetime.wp_hz_sperre_bis', 'timestamp') | float(0)) }}
+      hz_runter: >
+        {{ delta is not none and offset is not none
+           and regelmodus != 'pv'
+           and hz > c.hz_ziel and kompressor_min >= c.hz_laufzeit_min
+           and delta >= c.hz_delta_min and offset > untergrenze }}
+      # (8) Überhöhung nur bei niedriger Frequenz oder wenn die WP sonst abschaltet
+      ueberhoehung_ok: >
+        {{ hz < c.ueberhoehung_hz_max or (delta is not none and delta >= c.takt_delta) }}
+      # (9) Wächter: Offset, bei dem die stehende WP wieder anläuft (-99 = nicht berechenbar)
+      wach_offset: >
+        {% if vl_ist is none or vl_soll is none or offset is none %}-99
+        {% else %}{{ [offset + ((vl_ist + c.wach_gap - vl_soll) | round(0, 'ceil') | int), c.wach_offset_max] | min }}{% endif %}
+      schritt_roh: >-
+        {%- if delta is none or offset is none -%}0
+        {%- elif offset < offset_boden -%}1
+        {%- elif hz_runter -%}-1
+        {%- elif regelmodus == 'pv' -%}
+          {%- if delta >= c.delta_pv and offset < c.offset_pv_ziel and (vl_soll + 1) <= c.vl_max -%}1
+          {%- elif delta < c.delta_runter_pv and offset > untergrenze -%}-1
+          {%- else -%}0{%- endif -%}
+        {%- elif regelmodus == 'abbau' -%}
+          {%- if delta < c.delta_abbau and offset > abbau_ziel -%}-1
+          {%- else -%}0{%- endif -%}
+        {%- else -%}
+          {%- set schwelle = c.delta_ab_10 if (ab_10 and offset < c.offset_ab_10_weich_max) else c.delta_normal -%}
+          {%- if delta > schwelle and offset < c.offset_max and (vl_soll + 1) <= c.vl_max and ueberhoehung_ok -%}1
+          {%- elif delta < c.delta_runter and offset > untergrenze -%}-1
+          {%- else -%}0{%- endif -%}
+        {%- endif -%}
+      schritt: >-
+        {{ 0 if (schritt_roh | int(0) > 0 and hz_sperre and offset >= offset_boden) else (schritt_roh | int(0)) }}
+      # (4) Anzeige
+      phase: >-
+        {{ ('Urlaub · ' if urlaub else '') ~
+           ('Anlauf-Rampe' if rampe else
+            'PV-Modus' if regelmodus == 'pv' else
+            'PV-Abbau' if regelmodus == 'abbau' else
+            'Nach Warmwasser' if nach_ww else
+            ('Normal ab ' ~ c.t_offset_ab) if ab_10 else
+            ('Normal vor ' ~ c.t_offset_ab)) }}
+
+    actions:
+      # ---- Rampen-Merker aufräumen (Rampe abgebrochen / zu alt) ----
+      - if:
+          - condition: template
+            value_template: "{{ rampe_flag and not rampe }}"
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.wp_rampe
+
+      # ---- PV-Merker pflegen (nur bei Tick) ----
+      - if:
+          - condition: trigger
+            id: nachziehen
+        then:
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ im_fenster and pv_hoch and not pv_latch }}"
+                sequence:
+                  - action: input_boolean.turn_on
+                    target:
+                      entity_id: input_boolean.wp_pv_modus
+              - conditions:
+                  - condition: template
+                    value_template: >
+                      {{ pv_latch and not pv_hoch and
+                         (not im_fenster or offset is none or offset <= abbau_ziel
+                          or abbau_zu_lang) }}
+                sequence:
+                  - action: input_boolean.turn_off
+                    target:
+                      entity_id: input_boolean.wp_pv_modus
+                  - action: input_datetime.set_datetime
+                    target:
+                      entity_id: input_datetime.wp_pv_ende_um
+                    data:
+                      timestamp: "{{ now().timestamp() | int }}"
+              # Abbau läuft: Zeitstempel fortschreiben => Wiedereinstieg bleibt gesperrt
+              - conditions:
+                  - condition: template
+                    value_template: "{{ pv_latch and not pv_hoch }}"
+                sequence:
+                  - action: input_datetime.set_datetime
+                    target:
+                      entity_id: input_datetime.wp_pv_ende_um
+                    data:
+                      timestamp: "{{ now().timestamp() | int }}"
+
+      # ---- Nach-WW-Merker zurücksetzen (nur bei Tick) ----
+      # FIX (Punkt 9): Der Merker muss mindestens 10 Min alt sein. Vorher wurde er im
+      # selben Tick wie das WW-Ende (13:24:00) sofort wieder gelöscht, weil der
+      # Kompressor ja schon lange lief => Taktende-Pfad setzte den Offset auf -2.
+      - if:
+          - condition: trigger
+            id: nachziehen
+          - condition: state
+            entity_id: input_boolean.wp_nach_ww
+            state: 'on'
+          - condition: template
+            value_template: >
+              {{ (now() - states.input_boolean.wp_nach_ww.last_changed).total_seconds() >= 600 }}
+          - condition: or
+            conditions:
+              - condition: template
+                value_template: "{{ not im_fenster }}"
+              - condition: state
+                entity_id: binary_sensor.wp_kompressor_aktiv
+                state: 'on'
+                for: '00:10:00'
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.wp_nach_ww
+
+      # ---- Offset-Regelung / Wächter / Taktende / WW-Ende (nur EIN Pfad pro Lauf) ----
+      - choose:
+          # 0) WÄCHTER (Punkt 9): Kompressor steht im Heizbetrieb zu lange => anschieben
+          #    Nur wenn input_boolean.wp_waechter AN ist (Standard: AUS)
+          - conditions:
+              - condition: trigger
+                id: nachziehen
+              - condition: state
+                entity_id: input_boolean.wp_waechter
+                state: 'on'
+              - condition: template
+                value_template: "{{ im_fenster and jetzt < c.t_abschalt }}"
+              - condition: state
+                entity_id: binary_sensor.wp_kompressor_aktiv
+                state: 'off'
+                for:
+                  minutes: "{{ c.wach_min }}"
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+                for: '00:10:00'
+              # V4: nur wenn die WP wirklich fehlt (Raum zu kalt). Ist es warm genug, bleibt sie aus.
+              - condition: template
+                value_template: "{{ raum is none or raum < c.wach_raum_max }}"
+              - condition: template
+                value_template: "{{ waechter_ok }}"
+              - condition: template
+                value_template: "{{ offset is not none and wach_offset > offset }}"
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                data:
+                  value: '{{ wach_offset }}'
+              - action: input_datetime.set_datetime
+                target:
+                  entity_id: input_datetime.wp_waechter_letzter
+                data:
+                  timestamp: "{{ now().timestamp() | int }}"
+              - action: counter.increment
+                target:
+                  entity_id: counter.wp_waechter_heute
+
+          # 1) Nachziehen in beide Richtungen
+          - conditions:
+              - condition: trigger
+                id: nachziehen
+              - condition: template
+                value_template: "{{ im_fenster and not rampe }}"
+              - condition: template
+                value_template: "{{ delta is not none and offset is not none }}"
+              - condition: template
+                value_template: "{{ schritt | int(0) != 0 }}"
+              - condition: state
+                entity_id: binary_sensor.wp_kompressor_aktiv
+                state: 'on'
+                for: '00:05:00'
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+                for: '00:10:00'
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                data:
+                  value: '{{ offset + (schritt | int(0)) }}'
+              # Hz-Absenkung => Hochregeln für hz_sperre_min Minuten sperren
+              - if:
+                  - condition: template
+                    value_template: "{{ hz_runter }}"
+                then:
+                  - action: input_datetime.set_datetime
+                    target:
+                      entity_id: input_datetime.wp_hz_sperre_bis
+                    data:
+                      timestamp: "{{ (now().timestamp() + c.hz_sperre_min * 60) | int }}"
+
+          # 1b) Nach WW: WP ist aus und startet nicht mehr an => Offset jetzt senken
+          #     V4: nicht während der Anlauframpe und nicht, wenn der Offset gerade erst
+          #     angehoben wurde (Kickstart von Hand, Wächter): Log 24.11. 12:42.
+          - conditions:
+              - condition: trigger
+                id: nachziehen
+              - condition: template
+                value_template: "{{ not rampe and offset_alter_min >= 5 }}"
+              - condition: template
+                value_template: "{{ im_fenster }}"
+              - condition: state
+                entity_id: input_boolean.wp_nach_ww
+                state: 'on'
+              - condition: template
+                value_template: >
+                  {{ (now() - states.input_boolean.wp_nach_ww.last_changed).total_seconds()
+                     >= c.nach_ww_warte_min * 60 }}
+              - condition: state
+                entity_id: binary_sensor.wp_kompressor_aktiv
+                state: 'off'
+                for:
+                  minutes: "{{ c.nach_ww_warte_min }}"
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ offset is not none and offset > c.offset_nach_takt }}"
+                then:
+                  - action: number.set_value
+                    target:
+                      entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                    data:
+                      value: '{{ c.offset_nach_takt }}'
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.wp_nach_ww
+
+          # 2) Kompressor stoppt nach t_abschalt => Wiederanlauf verhindern (nur Übergang)
+          - conditions:
+              - condition: trigger
+                id: kompressor_aus
+              - condition: template
+                value_template: "{{ jetzt >= c.t_abschalt }}"
+              - condition: state
+                entity_id: switch.panasonic_heat_pump_main_heatpump_state
+                state: 'on'
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+            sequence:
+              # kurz warten, damit ein Abtau-Stopp nicht fälschlich als Takt-Ende zählt
+              - delay: '00:00:20'
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+              - condition: state
+                entity_id: binary_sensor.wp_kompressor_aktiv
+                state: 'off'
+              - action: switch.turn_off
+                target:
+                  entity_id: switch.panasonic_heat_pump_main_heatpump_state
+
+          # 3) Taktende: Offset zurücksetzen (nicht direkt nach Warmwasser)
+          - conditions:
+              - condition: trigger
+                id: kompressor_aus
+              - condition: template
+                value_template: "{{ im_fenster and jetzt < c.t_abschalt }}"
+              - condition: state
+                entity_id: input_boolean.wp_nach_ww
+                state: 'off'
+              - condition: template
+                value_template: "{{ delta is not none and offset is not none }}"
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+              - condition: template
+                value_template: "{{ delta >= c.ueberschwinger_k and offset > c.offset_nach_takt }}"
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                data:
+                  value: '{{ c.offset_nach_takt }}'
+
+          # 4) Nach Warmwasser-Ende: Modus zurück, Offset hoch + Merker
+          - conditions:
+              - condition: trigger
+                id: ww_ende
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ c.ww_modus_danach | length > 0 }}"
+                then:
+                  - action: select.select_option
+                    target:
+                      entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                    data:
+                      option: '{{ c.ww_modus_danach }}'
+              - if:
+                  - condition: template
+                    value_template: "{{ im_fenster }}"
+                then:
+                  - action: number.set_value
+                    target:
+                      entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                    data:
+                      value: '{{ c.offset_nach_ww }}'
+                  - action: input_boolean.turn_on
+                    target:
+                      entity_id: input_boolean.wp_nach_ww
+
+      # ---- Warmwasser-Start (nicht im Urlaub) ----
+      # Start bei: PV Ø15min > pv_ww_schwelle_w UND Batterie >= batt_ww_min  ODER  Fallback ab t_ww
+      - choose:
+          - conditions:
+              - condition: trigger
+                id: nachziehen
+              - condition: template
+                value_template: "{{ c.ww_aktiv and ww_erlaubt }}"
+              - condition: template
+                value_template: "{{ jetzt < c.t_ww_spaetestens }}"
+              - condition: state
+                entity_id: switch.panasonic_heat_pump_main_heatpump_state
+                state: 'on'
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+              - condition: template
+                value_template: >
+                  {{ jetzt >= c.t_ww
+                     or (pv_mittel > c.pv_ww_schwelle_w and batt_soc >= c.batt_ww_min) }}
+              - condition: template
+                value_template: >
+                  {{ states('sensor.panasonic_heat_pump_main_dhw_temp') | float(99)
+                     < c.ww_temp_min }}
+              - condition: template
+                value_template: >
+                  {{ states('select.panasonic_heat_pump_main_operating_mode_state')
+                     != c.ww_modus }}
+            sequence:
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.wp_nach_ww
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_dhw_target_temp
+                data:
+                  value: '{{ ww_ziel_temp }}'
+              - action: select.select_option
+                target:
+                  entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                data:
+                  option: '{{ c.ww_modus }}'
+
+      # ---- Regelphase für das Dashboard ----
+      - if:
+          - condition: template
+            value_template: "{{ states('input_text.wp_regelphase') != phase }}"
+        then:
+          - action: input_text.set_value
+            target:
+              entity_id: input_text.wp_regelphase
+            data:
+              value: "{{ phase }}"
+
+  # --------------------------------------------------------------------------
+  # WINTER (24 h Dauerbetrieb)   -- NEU, ersetzt die alte Winter-Automation
+  #
+  #   Nacht (t_nacht_start - t_nacht_ende, aktuell 19:00 - 08:00) : Ziel-Offset -2. Droht die WP auszugehen
+  #       (VL_ist > VL_soll + 1,8 K), wird der Offset um 1 angehoben (bis
+  #       offset_nacht_max); bei VL_ist < VL_soll + 0,4 K wieder um 1 gesenkt,
+  #       bis -2 erreicht ist.
+  #   Abend-Rampe: ab 20:00 wird der Offset NICHT hart auf -2 gesetzt, sondern
+  #       schrittweise gesenkt (-1 je Tick, solange VL_ist < VL_soll + 0,8 K).
+  #       Ein Schritt erhöht den Abstand um ca. 1 K, danach bleibt er unter
+  #       1,8 K: kein Hochregeln, und die Abschaltschwelle der WP (> 2 K für
+  #       3 Min) wird nicht erreicht.
+  #       Steht der Kompressor seit 5 Min, wird sofort auf -2 gesetzt.
+  #   Morgen-Rampe: ab 07:00 wird der Offset schrittweise auf 0 angehoben (+1,
+  #       sobald VL_ist >= VL_soll - 0,3 K, also wenn der VL das Ziel erreicht
+  #       hat), spätestens ab 09:00 je Tick. Nie als Sprung um 2.
+  #   Tag 07:00 - 20:00 : Offset 0, Nachziehen bis offset_max, PV-Modus bis +3.
+  #   Die WP läuft durchgehend (Wochentimer der WP muss AUS sein).
+  #   Wird sie ausgeschaltet, schaltet diese Automation sie wieder ein.
+  #   Zum Abstellen: Modus auf "Aus" stellen.
+  #
+  #   Hz-Rückführung und Warmwasser wie im Modus Übergang.
+  #   Abtauung: kein Hochregeln/Absenken während und 10 Min nach einer Abtauung.
+  #
+  #   NEU in V3: Fix Nach-WW-Merker (Punkt 9), Wächter gegen "Einschlafen" (9),
+  #   Überhöhung nur bei Hz < 36 oder Takt-Gefahr (8), Pause während der
+  #   Anlauframpe (11/13), Regelphase fürs Dashboard (4). Nachts gedrosselte Pumpe:
+  #   siehe Automation "WP Pumpe Nacht" (7).
+  # --------------------------------------------------------------------------
+  - alias: "WP Optimierung Winter"
+    id: wp_optimierung_winter
+    description: >
+      Winterbetrieb 24 h: nachts Offset -2, tagsüber 0 mit Nachziehen und
+      PV-Modus bis +3, Hz-Rückführung, Warmwasser mittags, WP-Wächter.
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: time_pattern
+        minutes: /2
+        id: nachziehen
+      - trigger: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        from: 'on'
+        to: 'off'
+        id: kompressor_aus
+      - trigger: state
+        entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+        from: Tank
+        to: Room
+        id: ww_ende
+      - trigger: state
+        entity_id: input_select.wp_modus
+        to: Winter
+        id: init
+      - trigger: homeassistant
+        event: start
+        id: init
+    conditions:
+      - condition: state
+        entity_id: input_select.wp_modus
+        state: Winter
+    variables:
+      # ============================ KONFIGURATION ============================
+      # --- LESEHILFE: delta = VL_ist - VL_soll (in Kelvin) ---------------------
+      #   delta > 0 : VL_ist liegt ÜBER VL_soll (WP ist "voraus", hat Reserve)
+      #   delta < 0 : VL_ist liegt UNTER VL_soll (WP schafft den Soll noch nicht)
+      # Alle "delta_*"-Schwellen funktionieren nach einem von zwei Mustern:
+      #   ERHÖHEN-Schwelle : Offset +1, wenn delta GRÖSSER (bzw. gleich) der Schwelle ist.
+      #       größerer Wert  = zögerlicher (VL muss erst weiter über Soll liegen)
+      #       negativer Wert = aggressiver (erhöht schon, obwohl VL noch unter Soll liegt)
+      #   ABSENKEN-Schwelle: Offset -1, wenn delta KLEINER der Schwelle ist.
+      #       negativer Wert = zögerlicher (VL muss erst deutlich UNTER Soll fallen)
+      #       positiver Wert = aggressiver (senkt schon, obwohl VL noch über Soll liegt)
+      # Pro 2-Min-Tick höchstens ein Schritt (+1/-1). Ein Schritt verschiebt VL_soll um
+      # ca. 1 K, also delta um ca. 1 K. Darum: Erhöhen-Schwelle immer mindestens ~1 K
+      # ÜBER der Absenken-Schwelle halten, sonst flattert der Offset.
+      # Sicherheitsgrenze: bei delta > ca. +2 K über 3 Min schaltet die WP ab (Takt).
+
+      # --- Uhrzeiten (immer 'HH:MM' mit führender Null + Anführungszeichen!) ---
+      t_nacht_start: '19:30'      # ab hier NACHT (Offset-Ziel offset_nacht)
+      t_nacht_ende: '08:00'       # ab hier TAG (Offset-Ziel offset_tag_min), Morgen-Rampe beginnt
+      t_ww_frueh: '10:00'         # Warmwasser per PV frühestens ab hier
+      t_ww: '13:00'               # Warmwasser-Fallback: ab hier WW starten, auch ohne PV
+      t_ww_spaetestens: '15:30'   # nach dieser Zeit keine normale WW-Bereitung mehr starten
+      t_ww_notfall_ab: '11:30'    # Notfall-WW (Speicher fast kalt) erlaubt ab ...
+      t_ww_notfall_bis: '14:00'   # ... bis (nur wenn ww_notfall_aktiv: true)
+
+      # --- Offsets ---
+      offset_nacht: -2            # Ziel-Offset in der Nacht (negativ = kälterer VL, spart Strom)
+      offset_tag_min: 0           # Untergrenze am Tag
+      offset_max: 2               # Obergrenze Nachziehen am Tag (ohne PV-Modus)
+      offset_pv_ziel: 5           # Ziel-Offset im PV-Modus (positiv = wärmerer VL)
+      offset_abbau_ziel: 0        # Ziel nach PV-Ende (nie unter die Tag-Untergrenze)
+      offset_nach_ww: 5           # Offset direkt nach Warmwasser-Ende
+      vl_max: 40                  # VL_soll + 1 darf diesen Wert nicht überschreiten (°C)
+
+      # --- NACHT-Regelung (t_nacht_start bis t_nacht_ende) ---
+      # Ziel ist offset_nacht. Der Offset darf aber zeitweise ANGEHOBEN werden, damit die WP
+      # nicht in den Takt-Stopp läuft; danach geht es über delta_nacht_runter wieder zurück.
+      offset_nacht_max: 1         # höchster Offset, auf den nachts angehoben werden darf
+                                  #   (z.B. 1 = nachts maximal +1)
+      delta_nacht_hoch: 1.8       # ERHÖHEN: nachts Offset +1 wenn delta > 1,8 (Takt-Gefahr, Stopp bei ~2)
+      delta_nacht_runter: 0.6     # ABSENKEN: nachts Offset -1 wenn delta < +0,6 (zurück zum Nachtziel)
+      # Abend-Rampe: von t_nacht_start bis t_abend_rampe_ende wird schneller abgesenkt,
+      # damit der Tag-Offset nicht abrupt auf -2 springt (das würde die WP stoppen).
+      delta_abend_runter: 0.8     # ABSENKEN in der Abend-Rampe: Offset -1 solange delta < +0,8.
+                                  #   Obergrenze sinnvoll: delta_nacht_hoch - 1 (sonst wird sofort
+                                  #   wieder hochgeregelt bzw. die 2-K-Abschaltschwelle erreicht).
+      t_abend_rampe_ende: '22:00' # danach gilt wieder delta_nacht_runter
+
+      # --- MORGEN-Rampe (ab t_nacht_ende, von offset_nacht hoch auf offset_tag_min) ---
+      delta_morgen: -0.2          # ERHÖHEN: +1 pro Tick sobald delta >= -0,3 (VL hat das Ziel erreicht)
+      t_morgen_hart: '10:00'      # spätestens ab dieser Zeit +1 je Tick, auch ohne VL-Bedingung
+
+      # --- Vereisungs-Bremse (optional) ---
+      # Wirkt nur wenn input_boolean.wp_vereisung_bremse AN ist UND
+      # binary_sensor.wp_vereisungsrisiko AN ist (Log 20.10.: Abtauungen bei 0-2 °C alle
+      # 60-80 Min). Dann: PV-Ziel nur bis pv_ziel_bremse. Die Warmwasser-Bereitung wird
+      # von der Bremse NICHT mehr blockiert (V4: im WW-Betrieb kaum Vereisung/Abtauung).
+      pv_ziel_bremse: 3           # Ziel-Offset im PV-Modus, solange die Bremse aktiv ist
+
+      # --- Schwellen VL-Abweichung TAGSÜBER (siehe LESEHILFE) ---
+      # NORMALBETRIEB:
+      delta_normal: 1.4           # ERHÖHEN: Offset +1 wenn delta > 1,4
+      delta_runter: -0.2          # ABSENKEN: Offset -1 wenn delta < -0,2
+      # PV-MODUS:
+      delta_pv: -1              # ERHÖHEN: Offset +1 wenn delta >= -0,3
+      delta_runter_pv: -1.5       # ABSENKEN: Offset -1 wenn delta < -1,5 (weit weg, gegen Flattern)
+      # PV-ABBAU:
+      delta_abbau: 0.9            # ABSENKEN: Offset -1 solange delta < +0,4 (Abbau bis VL_ist 0,4 K
+                                  #   über Soll liegt). Größer = schnellerer/tieferer Abbau.
+      # SONSTIGES:
+      ueberschwinger_k: 2         # Taktende: Zurücksetzen nur wenn delta beim Stopp >= 2
+      nach_ww_warte_min: 10       # Min. nach WW-Ende ohne Kompressorstart, bevor offset_nach_ww gesenkt wird
+
+      # --- Hz-Rückführung (nur tagsüber, nur wenn NICHT im PV-Modus) ---
+      hz_ziel: 37                 # Hz über diesem Wert = "läuft zu schnell" (im Winter höher als im
+                                  #   Übergang, weil mehr Heizbedarf)
+      hz_delta_min: -0.3          # Absenkung nur wenn delta >= -0,3
+      hz_laufzeit_min: 25         # Kompressor muss mindestens so lange laufen (Min.)
+      hz_sperre_min: 15           # nach Hz-Absenkung so viele Min. KEIN Hochregeln (tagsüber)
+      abtau_sperre_min: 10        # Mindestabstand zur letzten Abtauung für Regelschritte (Min.)
+
+      # --- PV-Modus: Ein-/Ausstieg (Erklärung siehe Modus Übergang) ---
+      pv_schwelle_w: 2500         # W, EINSTIEG: PV Ø15min muss darüber liegen
+      pv_halte_w: 2000            # W, HALTEN: im PV-Modus bleiben solange PV Ø15min darüber (< pv_schwelle_w!)
+      pv_sperre_min: 45           # Min. Wiedereinstiegs-Sperre nach Ende des PV-Modus (0 = aus)
+      abbau_max_min: 30           # PV-Abbau höchstens so lange; danach PV-Modus beenden, auch wenn der
+                                  #   Offset noch nicht abgesenkt ist (Log 05.11.: WP lief auf 19-20 Hz,
+                                  #   VL blieb 0,5-0,75 K über Soll, delta_abbau 0,4 wurde nie erreicht)
+      pv_ende_vor_sonnenuntergang_min: 45   # Min. vor sensor.sun_next_setting: kein PV-Modus mehr (0 = aus)
+      pv_ww_schwelle_w: 3500      # W, WW-Start per PV ab PV Ø15min über diesem Wert ...
+      batt_ww_min: 50             # ... UND Batterie mindestens so viel %
+
+      # --- Warmwasser ---
+      ww_temp_min: 45             # °C, normale WW-Bereitung nur wenn Speicher darunter
+      ww_notfall_aktiv: false     # true = Notfall-Warmwasser nutzen, false = nie
+      ww_temp_notfall: 38         # °C, Notfall-WW wenn Speicher darunter (im Zeitfenster t_ww_notfall_*)
+      ww_ziel_basis: 51           # °C, WW-Zieltemperatur ab ww_stunde_ref Uhr
+      ww_ziel_max: 53             # °C, Obergrenze
+      ww_stunde_ref: 13           # Uhr: je volle Stunde davor +1 °C Ziel
+      ww_modus: Heat+DHW
+      ww_modus_danach: 'Heat only'  # '' = nicht ändern
+
+      # --- NEU: Überhöhung (8) und Wächter (9) ---
+      ueberhoehung_hz_max: 37     # Überhöhung (Offset +1 tagsüber, ohne PV-Modus) nur wenn Hz darunter ...
+      takt_delta: 1.8             # ... ODER delta mindestens so groß (WP geht sonst aus)
+      wach_min: 15                # V4: Kompressor so lange aus (Heizbetrieb) => Wächter prüft
+      wach_gap: 4.0               # Wächter: VL_soll = VL_ist + wach_gap (WP startet ab ca. 3 K)
+      wach_offset_max: 2          # Wächter hebt den Offset höchstens bis hier
+      # V4: Wächter NUR, wenn die WP wirklich fehlt (Wohnzimmer zu kalt). Ist es warm genug,
+      # darf sie so lange still stehen, wie sie will (wenig Takte).
+      wach_raum_tag: 20.0         # °C Wohnzimmer, tagsüber
+      wach_raum_nacht: 19.0       # °C Wohnzimmer, nachts (t_nacht_start - t_nacht_ende)
+      wach_pause_min: 60          # nach einem Wächter-Eingriff so lange kein weiterer
+      offset_boden: -2            # tiefster "normaler" Offset; darunter nur die Anlauframpe
+
+      # --- NEU (15): KALTE NACHT (binary_sensor.wp_kaltbetrieb = AN) ---
+      # Problem (Log 05.11., WP-Außentemp <= 4 °C): Die WP läuft nicht mehr auf 19 Hz, sondern
+      # mindestens ~34 Hz. Der VL steigt dann schneller als der Soll, delta erreicht +2 K und
+      # die WP geht nach ca. 35 Min aus (Takt). Gegenmaßnahmen nur NACHTS (t_nacht_start-t_nacht_ende):
+      #  1) Läuft die WP mit Hz >= kalt_hz_min, darf der Offset bis kalt_offset_max steigen,
+      #     früher (kalt_delta_hoch) und bei großem delta mit Doppelschritt.
+      #  2) Solange sie so hoch läuft, wird NICHT abgesenkt (außer VL weit unter Soll).
+      #  3) Nach einem Stopp wartet der Wächter wach_min_kalt Min. statt wach_min.
+      #  4) Stoppt die WP zwischen t_pause_ab und t_pause_bis, bleibt sie bis t_pause_bis aus.
+      #     Stoppt sie früher, wird (wie bisher) auf offset_nacht zurückgesetzt, die Pause
+      #     bis zum Wächter ist nur länger.
+      kalt_hz_min: 33             # Hz ab hier gilt "Kompressor regelt hoch" (WP-Minimum bei Kälte ca. 34)
+      kalt_offset_max: 2          # höchster Nacht-Offset im Kaltbetrieb (positiv = wärmerer VL)
+      kalt_delta_hoch: 1.8        # ERHÖHEN: Offset +1 wenn delta > 1,0 (früher als delta_nacht_hoch 1,8,
+                                  #   weil der VL bei 34 Hz sehr schnell steigt)
+      kalt_delta_stark: 15       # ERHÖHEN um +2 (Doppelschritt) wenn delta > 1,8 (Stopp droht bei ca. +2)
+      kalt_delta_runter: -0.5     # ABSENKEN (nur bei Hz >= kalt_hz_min): Offset -1 wenn delta < -0,5.
+                                  #   Läuft die WP wieder unter kalt_hz_min, gilt die normale Nacht-
+                                  #   Regelung (delta_nacht_runter) und der Offset geht zurück auf offset_nacht.
+      wach_min_kalt: 120           # Wächter-Wartezeit in der kalten Nacht (statt wach_min)
+      kalt_pause_aktiv: true      # false = keine Pause (WP startet dann von selbst, sobald der VL fällt)
+      t_pause_ab: '01:00'         # Stopp ab dieser Uhrzeit ...
+      t_pause_bis: '07:00'        # ... bleibt die WP bis hierher aus
+      pause_raum_min: 18.5        # °C Wohnzimmer: darunter keine Pause (bzw. Pause wird beendet)
+
+      # ============================ BERECHNUNG ===============================
+      jetzt: "{{ now().strftime('%H:%M') }}"
+      vl_ist: >
+        {{ states('sensor.panasonic_heat_pump_main_main_outlet_temp')
+           | float(none) }}
+      vl_soll: >
+        {{ states('sensor.panasonic_heat_pump_main_main_target_temp')
+           | float(none) }}
+      offset: >
+        {{ states('number.panasonic_heat_pump_main_z1_heat_request_temp')
+           | float(none) }}
+      pv_mittel: >
+        {{ states('sensor.pv_leistung_mittel_15min') | float(0) }}
+      batt_soc: >
+        {{ states('sensor.goodwe_battery_state_of_charge') | float(0) }}
+      dhw: >
+        {{ states('sensor.panasonic_heat_pump_main_dhw_temp') | float(99) }}
+      ww_ziel_temp: >
+        {{ [ww_ziel_basis + ([ww_stunde_ref - now().hour, 0] | max), ww_ziel_max] | min }}
+      delta: >
+        {{ (vl_ist - vl_soll)
+           if (vl_ist is not none and vl_soll is not none)
+           else none }}
+      nacht: "{{ jetzt >= t_nacht_start or jetzt < t_nacht_ende }}"
+      im_fenster: "{{ not nacht }}"
+      # --- PV-Modus-Entscheidung (Hysterese + Wiedereinstiegs-Sperre + Sonnenuntergang) ---
+      pv_latch: "{{ is_state('input_boolean.wp_pv_modus', 'on') }}"
+      # Sonne geht bald unter => kein PV-Modus mehr. Fällt der Sensor aus: Sperre aus.
+      sonne_ende: >
+        {% set ts = as_timestamp(states('sensor.sun_next_setting'), none) %}
+        {{ pv_ende_vor_sonnenuntergang_min > 0 and ts is not none
+           and 0 < (ts - now().timestamp()) < pv_ende_vor_sonnenuntergang_min * 60 }}
+      # Zeitpunkt, zu dem der PV-Modus zuletzt endete bzw. im Abbau war (wird pro Tick fortgeschrieben)
+      pv_ende_ts: "{{ state_attr('input_datetime.wp_pv_ende_um', 'timestamp') | float(0) }}"
+      pv_gesperrt: "{{ now().timestamp() < pv_ende_ts + pv_sperre_min * 60 }}"
+      # Abbau läuft gerade (Zeitstempel wurde im letzten Tick fortgeschrieben)
+      pv_im_abbau: "{{ pv_latch and (now().timestamp() - pv_ende_ts) < 300 }}"
+      pv_hoch: >
+        {{ not sonne_ende and (
+             (pv_latch and not pv_im_abbau and pv_mittel > pv_halte_w)
+             or (pv_mittel > pv_schwelle_w and not pv_gesperrt)
+           ) }}
+      nach_ww: "{{ is_state('input_boolean.wp_nach_ww', 'on') }}"
+      untergrenze: "{{ offset_nacht if nacht else offset_tag_min }}"
+      abbau_ziel: "{{ [offset_abbau_ziel, untergrenze] | max }}"
+      bremse: >
+        {{ is_state('input_boolean.wp_vereisung_bremse', 'on')
+           and is_state('binary_sensor.wp_vereisungsrisiko', 'on') }}
+      pv_ziel: "{{ pv_ziel_bremse if bremse else offset_pv_ziel }}"
+      regelmodus: >-
+        {% if pv_hoch %}pv{% elif pv_latch %}abbau{% else %}normal{% endif %}
+      # Seit wann läuft der Abbau? (Regelphase enthält "PV-Abbau", last_changed = Beginn)
+      abbau_min: >
+        {{ ((now() - states.input_text.wp_regelphase.last_changed).total_seconds() / 60)
+           if 'PV-Abbau' in states('input_text.wp_regelphase') else 0 }}
+      abbau_zu_lang: "{{ regelmodus == 'abbau' and abbau_min >= abbau_max_min }}"
+      # Nachts: Offset liegt über dem Nachtziel (nur dafür gibt es den Sofort-Sprung,
+      # morgens wird NIE gesprungen, sondern über die Morgen-Rampe angehoben)
+      phase_ziel: "{{ offset_nacht }}"
+      phase_schnell: "{{ nacht and offset is not none and offset > offset_nacht }}"
+      abend_rampe: "{{ t_nacht_start <= jetzt < t_abend_rampe_ende }}"
+      delta_runter_nacht: "{{ delta_abend_runter if abend_rampe else delta_nacht_runter }}"
+      # --- Hz-Rückführung ---
+      hz: "{{ states('sensor.panasonic_heat_pump_main_compressor_freq') | float(0) }}"
+      kompressor_min: >
+        {{ ((now() - states.binary_sensor.wp_kompressor_aktiv.last_changed).total_seconds() / 60)
+           if is_state('binary_sensor.wp_kompressor_aktiv', 'on') else 0 }}
+      hz_sperre: >
+        {{ now().timestamp() < (state_attr('input_datetime.wp_hz_sperre_bis', 'timestamp') | float(0)) }}
+      hz_runter: >
+        {{ im_fenster and delta is not none and offset is not none
+           and regelmodus != 'pv'
+           and hz > hz_ziel and kompressor_min >= hz_laufzeit_min
+           and delta >= hz_delta_min and offset > untergrenze }}
+      rampe_flag: "{{ is_state('input_boolean.wp_rampe', 'on') }}"
+      rampe: >
+        {{ rampe_flag and (now() - states.input_boolean.wp_rampe.last_changed).total_seconds() < 3000 }}
+      raum: "{{ states('sensor.wohnzimmer_temperatur') | float(none) }}"
+      ueberhoehung_ok: >
+        {{ hz < ueberhoehung_hz_max or (delta is not none and delta >= takt_delta) }}
+      # --- NEU (15): Kaltbetrieb / Kalt-Pause ---
+      kalt: "{{ is_state('binary_sensor.wp_kaltbetrieb', 'on') }}"
+      kalt_hoch: "{{ nacht and kalt and hz >= kalt_hz_min }}"
+      pause_fenster: "{{ t_pause_ab <= jetzt < t_pause_bis }}"
+      pause_flag: "{{ is_state('input_boolean.wp_kalt_pause', 'on') }}"
+      raum_ok_pause: "{{ raum is not none and raum >= pause_raum_min }}"
+      pause_halten: "{{ pause_flag and pause_fenster and raum_ok_pause }}"
+      wach_min_eff: "{{ wach_min_kalt if (nacht and kalt) else wach_min }}"
+      wach_raum_max: "{{ wach_raum_nacht if nacht else wach_raum_tag }}"
+      waechter_ts: "{{ state_attr('input_datetime.wp_waechter_letzter', 'timestamp') | float(0) }}"
+      waechter_ok: "{{ now().timestamp() - waechter_ts > wach_pause_min * 60 }}"
+      # Alter der letzten Offset-Änderung (Min)
+      offset_alter_min: >
+        {{ (now() - states.number.panasonic_heat_pump_main_z1_heat_request_temp.last_changed).total_seconds() / 60 }}
+      wach_offset: >
+        {% if vl_ist is none or vl_soll is none or offset is none %}-99
+        {% else %}{{ [offset + ((vl_ist + wach_gap - vl_soll) | round(0, 'ceil') | int), wach_offset_max] | min }}{% endif %}
+      phase: >-
+        {{ 'Winter · ' ~
+           ('Kalt-Pause' if pause_halten else
+            'Anlauf-Rampe' if rampe else
+            'Kalte Nacht (Hz hoch)' if kalt_hoch else
+            'PV-Modus' if (not nacht and regelmodus == 'pv') else
+            'PV-Abbau' if (not nacht and regelmodus == 'abbau') else
+            'Nach Warmwasser' if nach_ww else
+            'Abend-Rampe' if abend_rampe else
+            'Nacht' if nacht else
+            'Morgen-Rampe' if (offset is not none and offset < offset_tag_min) else
+            'Tag') }}
+      schritt_roh: >-
+        {%- if delta is none or offset is none -%}0
+        {%- elif offset < offset_boden -%}1
+        {%- elif kalt_hoch -%}
+          {%- if delta > kalt_delta_stark and offset + 2 <= kalt_offset_max and (vl_soll + 2) <= vl_max -%}2
+          {%- elif delta > kalt_delta_hoch and offset < kalt_offset_max and (vl_soll + 1) <= vl_max -%}1
+          {%- elif delta < kalt_delta_runter and offset > offset_nacht -%}-1
+          {%- else -%}0{%- endif -%}
+        {%- elif nacht -%}
+          {%- if delta > delta_nacht_hoch and offset < offset_nacht_max and (vl_soll + 1) <= vl_max -%}1
+          {%- elif delta < delta_runter_nacht and offset > offset_nacht -%}-1
+          {%- else -%}0{%- endif -%}
+        {%- elif offset < offset_tag_min -%}
+          {%- if delta >= delta_morgen or jetzt >= t_morgen_hart -%}1
+          {%- else -%}0{%- endif -%}
+        {%- elif hz_runter -%}-1
+        {%- elif regelmodus == 'pv' -%}
+          {%- if delta >= delta_pv and offset < pv_ziel and (vl_soll + 1) <= vl_max -%}1
+          {%- elif delta < delta_runter_pv and offset > untergrenze -%}-1
+          {%- else -%}0{%- endif -%}
+        {%- elif regelmodus == 'abbau' -%}
+          {%- if delta < delta_abbau and offset > abbau_ziel -%}-1
+          {%- else -%}0{%- endif -%}
+        {%- else -%}
+          {%- if delta > delta_normal and offset < offset_max and (vl_soll + 1) <= vl_max and ueberhoehung_ok -%}1
+          {%- elif delta < delta_runter and offset > untergrenze -%}-1
+          {%- else -%}0{%- endif -%}
+        {%- endif -%}
+      schritt: >-
+        {{ 0 if (schritt_roh | int(0) > 0 and hz_sperre and not nacht) else (schritt_roh | int(0)) }}
+      # --- Warmwasser ---
+      ww_start_normal: >
+        {{ t_ww_frueh <= jetzt < t_ww_spaetestens
+           and dhw < ww_temp_min
+           and (jetzt >= t_ww or (pv_mittel > pv_ww_schwelle_w and batt_soc >= batt_ww_min)) }}
+      ww_start_notfall: >
+        {{ ww_notfall_aktiv and t_ww_notfall_ab <= jetzt < t_ww_notfall_bis
+           and dhw < ww_temp_notfall }}
+
+    actions:
+      # ---- NEU (15): Kalt-Pause beenden (Fenster vorbei, Raum zu kalt oder Moduswechsel) ----
+      # Die Variable pause_halten ist dann bereits FALSE, der Wächter schaltet die WP wieder ein.
+      - if:
+          - condition: template
+            value_template: >
+              {{ pause_flag and (not pause_halten
+                 or (trigger.platform | default('') == 'state' and trigger.id == 'init')) }}
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.wp_kalt_pause
+
+      # ---- Rampen-Merker aufräumen (Rampe abgebrochen / zu alt) ----
+      - if:
+          - condition: template
+            value_template: "{{ rampe_flag and not rampe }}"
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.wp_rampe
+
+      # ---- PV-Merker pflegen (nur bei Tick) ----
+      - if:
+          - condition: trigger
+            id: nachziehen
+        then:
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ im_fenster and pv_hoch and not pv_latch }}"
+                sequence:
+                  - action: input_boolean.turn_on
+                    target:
+                      entity_id: input_boolean.wp_pv_modus
+              - conditions:
+                  - condition: template
+                    value_template: >
+                      {{ pv_latch and not pv_hoch and
+                         (not im_fenster or offset is none or offset <= abbau_ziel
+                          or abbau_zu_lang) }}
+                sequence:
+                  - action: input_boolean.turn_off
+                    target:
+                      entity_id: input_boolean.wp_pv_modus
+                  - action: input_datetime.set_datetime
+                    target:
+                      entity_id: input_datetime.wp_pv_ende_um
+                    data:
+                      timestamp: "{{ now().timestamp() | int }}"
+              # Abbau läuft (PV-Modus vorbei, Offset wird noch gesenkt): Zeitstempel
+              # fortschreiben => Wiedereinstieg bleibt gesperrt, bis der Abbau fertig ist
+              # und pv_sperre_min danach vergangen sind.
+              - conditions:
+                  - condition: template
+                    value_template: "{{ pv_latch and not pv_hoch }}"
+                sequence:
+                  - action: input_datetime.set_datetime
+                    target:
+                      entity_id: input_datetime.wp_pv_ende_um
+                    data:
+                      timestamp: "{{ now().timestamp() | int }}"
+
+      # ---- Nach-WW-Merker zurücksetzen (nur bei Tick) ----
+      # FIX (Punkt 9): Merker muss mindestens 10 Min alt sein (sonst wurde er im selben
+      # Tick wie das WW-Ende sofort wieder gelöscht).
+      - if:
+          - condition: trigger
+            id: nachziehen
+          - condition: state
+            entity_id: input_boolean.wp_nach_ww
+            state: 'on'
+          - condition: template
+            value_template: >
+              {{ (now() - states.input_boolean.wp_nach_ww.last_changed).total_seconds() >= 600 }}
+          - condition: or
+            conditions:
+              - condition: template
+                value_template: "{{ not im_fenster }}"
+              - condition: state
+                entity_id: binary_sensor.wp_kompressor_aktiv
+                state: 'on'
+                for: '00:10:00'
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.wp_nach_ww
+
+      # ---- Offset-Regelung (nur EIN Pfad pro Lauf) ----
+      - choose:
+          # 0) Wächter: WP muss im Winter laufen (NICHT während der Kalt-Pause)
+          - conditions:
+              - condition: trigger
+                id:
+                  - nachziehen
+                  - init
+              - condition: template
+                value_template: "{{ not pause_halten }}"
+              - condition: state
+                entity_id: switch.panasonic_heat_pump_main_heatpump_state
+                state: 'off'
+            sequence:
+              - action: switch.turn_on
+                target:
+                  entity_id: switch.panasonic_heat_pump_main_heatpump_state
+
+          # 0b) WÄCHTER (Punkt 9): Kompressor steht im Heizbetrieb zu lange => anschieben
+          #     Nur wenn input_boolean.wp_waechter AN ist (Standard: AUS)
+          - conditions:
+              - condition: trigger
+                id: nachziehen
+              - condition: state
+                entity_id: input_boolean.wp_waechter
+                state: 'on'
+              - condition: state
+                entity_id: switch.panasonic_heat_pump_main_heatpump_state
+                state: 'on'
+              - condition: state
+                entity_id: binary_sensor.wp_kompressor_aktiv
+                state: 'off'
+                for:
+                  minutes: "{{ wach_min_eff }}"
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+                for: '00:10:00'
+              # V4: nur wenn die WP wirklich fehlt (Raum zu kalt), nicht zu oft
+              - condition: template
+                value_template: "{{ raum is none or raum < wach_raum_max }}"
+              - condition: template
+                value_template: "{{ waechter_ok }}"
+              - condition: template
+                value_template: "{{ offset is not none and wach_offset > offset }}"
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                data:
+                  value: '{{ wach_offset }}'
+              - action: input_datetime.set_datetime
+                target:
+                  entity_id: input_datetime.wp_waechter_letzter
+                data:
+                  timestamp: "{{ now().timestamp() | int }}"
+              - action: counter.increment
+                target:
+                  entity_id: counter.wp_waechter_heute
+
+          # 1) Nachts, Kompressor steht seit 5 Min: Offset sofort auf -2
+          #    (kein Abschalt-Risiko mehr; bei laufendem Kompressor greift die
+          #    schrittweise Rampe in Pfad 2)
+          - conditions:
+              - condition: trigger
+                id:
+                  - nachziehen
+                  - init
+              - condition: template
+                value_template: "{{ phase_schnell }}"
+              # V4: einen Wächter-Eingriff nicht sofort wieder zurücknehmen (10 Min Ruhe)
+              - condition: template
+                value_template: "{{ now().timestamp() - waechter_ts > 600 }}"
+              - condition: state
+                entity_id: binary_sensor.wp_kompressor_aktiv
+                state: 'off'
+                for: '00:05:00'
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                data:
+                  value: '{{ phase_ziel }}'
+
+          # 2) Nachziehen in beide Richtungen (Tag, Nacht und Rampen); pausiert in der Anlauframpe
+          - conditions:
+              - condition: trigger
+                id: nachziehen
+              - condition: template
+                value_template: "{{ not rampe }}"
+              - condition: template
+                value_template: "{{ delta is not none and offset is not none }}"
+              - condition: template
+                value_template: "{{ schritt | int(0) != 0 }}"
+              - condition: state
+                entity_id: binary_sensor.wp_kompressor_aktiv
+                state: 'on'
+                for: '00:05:00'
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+                for:
+                  minutes: "{{ abtau_sperre_min }}"
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                data:
+                  value: '{{ offset + (schritt | int(0)) }}'
+              # Hz-Absenkung => Hochregeln für hz_sperre_min Minuten sperren
+              - if:
+                  - condition: template
+                    value_template: "{{ hz_runter }}"
+                then:
+                  - action: input_datetime.set_datetime
+                    target:
+                      entity_id: input_datetime.wp_hz_sperre_bis
+                    data:
+                      timestamp: "{{ (now().timestamp() + hz_sperre_min * 60) | int }}"
+
+          # 2b) Nach WW: WP startet nicht mehr an => Offset jetzt senken
+          #     V4: nicht während der Anlauframpe und nicht, wenn der Offset gerade erst
+          #     angehoben wurde (Kickstart von Hand, Wächter): Log 24.11. 12:42.
+          - conditions:
+              - condition: trigger
+                id: nachziehen
+              - condition: template
+                value_template: "{{ not rampe and offset_alter_min >= 5 }}"
+              - condition: template
+                value_template: "{{ im_fenster }}"
+              - condition: state
+                entity_id: input_boolean.wp_nach_ww
+                state: 'on'
+              - condition: template
+                value_template: >
+                  {{ (now() - states.input_boolean.wp_nach_ww.last_changed).total_seconds()
+                     >= nach_ww_warte_min * 60 }}
+              - condition: state
+                entity_id: binary_sensor.wp_kompressor_aktiv
+                state: 'off'
+                for:
+                  minutes: "{{ nach_ww_warte_min }}"
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ offset is not none and offset > offset_tag_min }}"
+                then:
+                  - action: number.set_value
+                    target:
+                      entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                    data:
+                      value: '{{ offset_tag_min }}'
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.wp_nach_ww
+
+          # 3) Taktende (Kompressor aus, VL überschwungen): Offset auf Tag-Minimum.
+          #    NICHT direkt nach Warmwasser (dort greift 2b) und nicht bei Abtauung.
+          - conditions:
+              - condition: trigger
+                id: kompressor_aus
+              - condition: template
+                value_template: "{{ im_fenster }}"
+              - condition: state
+                entity_id: input_boolean.wp_nach_ww
+                state: 'off'
+              - condition: template
+                value_template: "{{ delta is not none and offset is not none }}"
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+              - condition: template
+                value_template: "{{ delta >= ueberschwinger_k and offset > offset_tag_min }}"
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                data:
+                  value: '{{ offset_tag_min }}'
+
+          # 3b) NEU (15): Kalte Nacht, WP stoppt zwischen t_pause_ab und t_pause_bis
+          #     => WP ausschalten, sie bleibt bis t_pause_bis aus (Takt-Zyklen vermeiden).
+          #     Stoppt sie vor t_pause_ab, greift Pfad 1 (Offset -2) und der Wächter mit wach_min_kalt.
+          - conditions:
+              - condition: trigger
+                id: kompressor_aus
+              - condition: template
+                value_template: >
+                  {{ kalt_pause_aktiv and nacht and kalt and pause_fenster and raum_ok_pause
+                     and not pause_flag }}
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: switch.panasonic_heat_pump_main_heatpump_state
+                state: 'on'
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+            sequence:
+              # kurz warten, damit ein Abtau-Stopp nicht fälschlich als Takt-Stopp zählt
+              - delay: '00:00:20'
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+              - condition: state
+                entity_id: binary_sensor.wp_kompressor_aktiv
+                state: 'off'
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - action: input_boolean.turn_on
+                target:
+                  entity_id: input_boolean.wp_kalt_pause
+              - action: switch.turn_off
+                target:
+                  entity_id: switch.panasonic_heat_pump_main_heatpump_state
+              - action: telegram_bot.send_message
+                data:
+                  chat_id: 35011269
+                  parse_mode: plain_text
+                  message: >
+                    ❄️ WP Kalt-Pause: Takt-Stopp um {{ now().strftime('%H:%M') }} bei
+                    {{ states('sensor.panasonic_heat_pump_main_outside_temp') }} °C
+                    (Gewächshaus {{ states('sensor.gewachshaus_temperatur') }} °C).
+                    WP bleibt bis {{ t_pause_bis }} aus (Wohnzimmer
+                    {{ states('sensor.wohnzimmer_temperatur') }} °C).
+
+          # 4) Nach Warmwasser-Ende: Modus zurück, tagsüber Offset hoch + Merker
+          - conditions:
+              - condition: trigger
+                id: ww_ende
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ ww_modus_danach | length > 0 }}"
+                then:
+                  - action: select.select_option
+                    target:
+                      entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                    data:
+                      option: '{{ ww_modus_danach }}'
+              - if:
+                  - condition: template
+                    value_template: "{{ im_fenster }}"
+                then:
+                  - action: number.set_value
+                    target:
+                      entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                    data:
+                      value: '{{ offset_nach_ww }}'
+                  - action: input_boolean.turn_on
+                    target:
+                      entity_id: input_boolean.wp_nach_ww
+
+      # ---- Warmwasser-Start, unabhängig vom Offset-Pfad ----
+      # Normal: 10:00-15:30 bei PV (Ø15min > 3,5 kW UND Batterie >= 50 %) oder ab 13:00,
+      #         wenn Speicher < 45 °C.
+      # Notfall: Speicher < 38 °C zwischen 06:30 und 19:00.
+      - choose:
+          - conditions:
+              - condition: trigger
+                id: nachziehen
+              - condition: state
+                entity_id: switch.panasonic_heat_pump_main_heatpump_state
+                state: 'on'
+              - condition: template
+                value_template: "{{ ww_start_normal or ww_start_notfall }}"
+              # NEU (21): globaler Warmwasser-Schalter
+              - condition: state
+                entity_id: input_boolean.wp_warmwasser_aktiv
+                state: 'on'
+              - condition: template
+                value_template: >
+                  {{ states('select.panasonic_heat_pump_main_operating_mode_state')
+                     != ww_modus }}
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+            sequence:
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.wp_nach_ww
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_dhw_target_temp
+                data:
+                  value: '{{ ww_ziel_temp }}'
+              - action: select.select_option
+                target:
+                  entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                data:
+                  option: '{{ ww_modus }}'
+
+      # ---- Regelphase für das Dashboard ----
+      - if:
+          - condition: template
+            value_template: "{{ states('input_text.wp_regelphase') != phase }}"
+        then:
+          - action: input_text.set_value
+            target:
+              entity_id: input_text.wp_regelphase
+            data:
+              value: "{{ phase }}"
+
+
+  # --------------------------------------------------------------------------
+  # ANLAUFRAMPE                                                  (Punkt 11 und 13)
+  #
+  # Problem (Log 03.11. 07:04): Nach dem Start steht VL_soll (30 °C) weit über
+  # VL_ist (21 °C). Die WP fährt hoch (34 -> 48 Hz); das Quiet-Mode-Limit hält sie nur
+  # kurz, und beim Aufheben springt die Frequenz. Nach einer Abtauung (08:54, 10:34)
+  # ist es dasselbe.
+  #
+  # Lösung: Offset zu Beginn so weit absenken, dass VL_soll nur wenig über VL_ist
+  # liegt (VL_ist + ramp_gap_*), und ihn dann schrittweise bis zum Ziel-Offset
+  # anheben. Das Ziel ist der Offset vor dem Start, höchstens aber ziel_max.
+  # Danach übernimmt wieder die normale Regelung. Die normalen Automationen
+  # pausieren, solange input_boolean.wp_rampe an ist.
+  #
+  # FIX (Log Mo 16.11. 05:18 und Mi 18.11. 05:19, Modus Übergang): Der VL steigt in den
+  # ersten Minuten mit 34-35 Hz um 4-6 K pro Minute, der VL_soll wurde nur um 1 K pro
+  # Minute angehoben (und nur, wenn er schon nah am VL_ist lag). Folge: VL_ist lag nach
+  # ca. 2 Min 3 K ÜBER VL_soll (31,5 °C bei Soll 28), die WP stoppte (Abschaltschwelle
+  # > 2 K). Jetzt:
+  #   * Die Rampe prüft alle schritt_s Sekunden (15 s statt 1 Min) und hebt den Offset
+  #     so weit an, dass VL_soll >= VL_ist + nachfuehr_gap_k bleibt (Mehrfachschritt
+  #     erlaubt, höchstens max_schritt je Prüfung). Der Soll läuft dem Ist also voraus.
+  #   * Der Start-Abstand ist größer (3 K statt 2 K; nach Abtauung 1,5 K statt 0,5 K).
+  #   * Das Ziel ist nicht hart: Liegt VL_ist beim Ziel-Offset noch mehr als ende_delta_k
+  #     über VL_soll, darf der Offset bis ziel + ueber_max höher gehen. Die Rampe endet
+  #     erst, wenn Ziel erreicht UND VL_ist - VL_soll <= ende_delta_k (WP schwingt nicht
+  #     mehr ab). Danach regelt die normale Optimierung wieder herunter.
+  #
+  # V4 ANLAUF-SCHUTZ (Log 24.11. 12:42): Nach dem Start steigt der VL oft kurz über den Soll
+  # (warmes Wasser aus dem Puffer, danach erst das kalte aus den Heizkörpern). Die Schleife läuft
+  # jetzt immer mindestens schutz_min Minuten und hebt den Offset an, solange VL_ist mehr als
+  # ende_delta_k über VL_soll liegt, bis ziel + ueber_max (VL_soll höchstens vl_max). Der Schutz gilt
+  # NUR in diesem Fenster nach einem Kompressorstart bzw. nach einer Abtauung. Stoppt die WP im
+  # Heizbetrieb später, weil das Haus keine Wärme mehr aufnimmt, greift weiter das Taktende
+  # (Offset zurück, WP bleibt aus). Die Hebungen werden in counter.wp_anlaufschutz_heute gezählt.
+  #
+  # Zusammen mit dem Quiet Mode (Sanftanlauf bzw. "Quiet nach Abtauung") bleibt die
+  # Frequenz so deutlich flacher. Ausschalten: input_boolean.wp_anlauframpe.
+  # Gilt in allen Modi inkl. Winter (nach Takt-Stopp oder Abtauung relevant).
+  # --------------------------------------------------------------------------
+  - alias: "WP Anlauframpe"
+    id: wp_anlauframpe
+    description: >
+      VL-Soll folgt dem VL-Ist nach Kompressorstart und nach Abtauung.
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        from: 'off'
+        to: 'on'
+        id: start
+      - trigger: state
+        entity_id: binary_sensor.wp_abtauung_aktiv
+        from: 'on'
+        to: 'off'
+        id: abtau_ende
+    conditions:
+      - condition: state
+        entity_id: input_boolean.wp_anlauframpe
+        state: 'on'
+      - condition: template
+        value_template: "{{ states('input_select.wp_modus') in ['Übergang', 'Fastsommer', 'Urlaub', 'Winter'] }}"
+    variables:
+      # ============================ KONFIGURATION ============================
+      ramp_gap_start_k: 3.0     # Start: VL_soll = VL_ist + 3 K (war 2; VL steigt schnell)
+      ramp_gap_abtau_k: 1.5     # nach Abtauung: VL_soll = VL_ist + 1,5 K (war 0,5)
+      nachfuehr_gap_k: 2.5      # Nachführen: Offset anheben, sobald VL_soll < VL_ist + 2,5 K
+      max_schritt: 2            # höchstens so viele Offset-Schritte je Prüfung
+      ende_delta_k: 1.0         # Ende erst wenn VL_ist - VL_soll <= 1,0 K (Stopp droht ab ca. 2 K)
+      ueber_max: 4              # Offset darf bis Ziel + 4 steigen, wenn der VL sonst überschwingt
+      schutz_min: 10            # V4 Anlauf-Schutzfenster (Min): NUR in dieser Zeit nach dem Start folgt der
+                                #   Offset dem VL nach oben (auch über das normale Maximum) und die Rampe
+                                #   endet frühestens hier. Danach gilt wieder die normale Regelung, und ein
+                                #   Takt-Stopp im Heizbetrieb (Haus nimmt keine Wärme mehr auf) bleibt erlaubt.
+      offset_min: -5            # tiefster Offset der Rampe (Wertebereich der WP prüfen!)
+      ziel_max: 0               # Rampe endet spätestens bei diesem Offset
+      vl_max: 40                # VL_soll darf durch die Rampe nicht über diesen Wert steigen
+      max_min: 40               # Zeitlimit der Rampe (Minuten)
+      schritt_s: 15             # Sekunden zwischen den Prüfungen
+    actions:
+      - delay: '00:00:20'       # Sensoren (VL-Soll, Offset) einschwingen lassen
+      - condition: template
+        value_template: >
+          {{ is_state('binary_sensor.wp_kompressor_aktiv', 'on')
+             and is_state('binary_sensor.wp_abtauung_aktiv', 'off')
+             and is_state('sensor.panasonic_heat_pump_main_threeway_valve_state', 'Room') }}
+      - variables:
+          gap: "{{ ramp_gap_abtau_k if trigger.id == 'abtau_ende' else ramp_gap_start_k }}"
+          o0: "{{ states('number.panasonic_heat_pump_main_z1_heat_request_temp') | float(none) }}"
+          s0: "{{ states('sensor.panasonic_heat_pump_main_main_target_temp') | float(none) }}"
+          vl0: "{{ states('sensor.panasonic_heat_pump_main_main_outlet_temp') | float(none) }}"
+      - condition: template
+        value_template: "{{ o0 is not none and s0 is not none and vl0 is not none }}"
+      - variables:
+          ziel: "{{ [o0, ziel_max] | min }}"
+          soll_ziel: "{{ s0 + ([o0, ziel_max] | min - o0) }}"
+          o_start: >
+            {{ [[ziel - ((soll_ziel - (vl0 + gap)) | round(0, 'ceil') | int), offset_min] | max, ziel] | min }}
+      # V4: Die Schleife läuft immer (Schutzfenster). Der Start-Offset wird nur abgesenkt, wenn
+      # VL_soll beim Ziel-Offset deutlich über VL_ist liegt (wie bisher). Liegt VL_ist schon über
+      # VL_soll (warmes Wasser aus dem Puffer, Log 24.11. 12:42), wird NICHT abgesenkt, die
+      # Schleife hebt den Offset an.
+      - action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.wp_rampe
+      - if:
+          - condition: template
+            value_template: "{{ o_start < ziel }}"
+        then:
+          - action: number.set_value
+            target:
+              entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+            data:
+              value: '{{ o_start }}'
+      - repeat:
+          sequence:
+            - delay:
+                seconds: "{{ schritt_s }}"
+            - variables:
+                o_now: "{{ states('number.panasonic_heat_pump_main_z1_heat_request_temp') | float(ziel) }}"
+                s_now: "{{ states('sensor.panasonic_heat_pump_main_main_target_temp') | float(0) }}"
+                vl_now: "{{ states('sensor.panasonic_heat_pump_main_main_outlet_temp') | float(0) }}"
+                # Schritte, damit VL_soll >= VL_ist + nachfuehr_gap_k (nur anheben, nie absenken)
+                n_nach: >
+                  {{ [((vl_now + nachfuehr_gap_k - s_now) | round(0, 'ceil') | int), 0] | max }}
+                # Überschwingen (VL_ist über VL_soll) innerhalb des Schutzfensters
+                ueber: >
+                  {{ (vl_now - s_now) > ende_delta_k and repeat.index * schritt_s < schutz_min * 60 }}
+                # Obergrenze: normal das Ziel, bei Überschwingen im Schutzfenster ziel + ueber_max
+                o_cap: "{{ ziel + ueber_max if ueber else ziel }}"
+                n_schritt: >
+                  {{ [[n_nach, max_schritt] | min, (o_cap - o_now) | int, (vl_max - s_now) | int] | min }}
+            - if:
+                - condition: template
+                  value_template: "{{ n_schritt > 0 }}"
+              then:
+                - action: number.set_value
+                  target:
+                    entity_id: number.panasonic_heat_pump_main_z1_heat_request_temp
+                  data:
+                    value: '{{ o_now + n_schritt }}'
+                - if:
+                    - condition: template
+                      value_template: "{{ ueber }}"
+                  then:
+                    - action: counter.increment
+                      target:
+                        entity_id: counter.wp_anlaufschutz_heute
+          until:
+            - condition: template
+              value_template: >
+                {% set o = states('number.panasonic_heat_pump_main_z1_heat_request_temp') | float(ziel) %}
+                {% set d = states('sensor.panasonic_heat_pump_main_main_outlet_temp') | float(0)
+                           - states('sensor.panasonic_heat_pump_main_main_target_temp') | float(0) %}
+                {{ repeat.index * schritt_s >= max_min * 60
+                   or (o >= ziel and d <= ende_delta_k and repeat.index * schritt_s >= schutz_min * 60)
+                   or is_state('binary_sensor.wp_kompressor_aktiv', 'off')
+                   or is_state('binary_sensor.wp_abtauung_aktiv', 'on')
+                   or is_state('sensor.panasonic_heat_pump_main_threeway_valve_state', 'Tank')
+                   or is_state('input_boolean.wp_rampe', 'off')
+                   or states('input_select.wp_modus') not in ['Übergang', 'Fastsommer', 'Urlaub', 'Winter'] }}
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.wp_rampe
+
+  # --------------------------------------------------------------------------
+  # SANFTANLAUF (Übergang + Fastsommer + Winter)
+  #
+  #   Kompressorstart: Quiet Mode 3
+  #   Nach 8 Minuten: 2
+  #   Nach weiteren 7 Minuten: 1
+  #   Nach weiteren 5 Minuten: Off
+  #
+  #   Geht der Kompressor zwischenzeitlich aus, wird die Sequenz abgebrochen.
+  #   Beim nächsten Start beginnt sie wieder bei Stufe 3.
+  #
+  #   NEU: Während einer Abtauung (Kompressor stoppt kurz und läuft im
+  #   Abtaubetrieb wieder an) wird KEIN Sanftanlauf gestartet, sondern Quiet
+  #   Mode auf Off gesetzt. Log 20.10.: Der Sanftanlauf startete nach jeder der
+  #   3 Abtauungen neu.
+  # --------------------------------------------------------------------------
+
+  - alias: "WP Sanftanlauf"
+    id: wp_sanftanlauf
+    description: >
+      Stufenweise Quiet-Mode-Reduktion nach Kompressorstart (nicht bei Abtauung).
+    mode: restart
+
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        from: "off"
+        to: "on"
+
+    conditions:
+      - condition: template
+        value_template: >
+          {{ states('input_select.wp_modus') in ['Übergang', 'Fastsommer', 'Winter', 'Urlaub'] }}
+
+    variables:
+      d3: 15    # Minuten Stufe 3
+      d2: 10    # Minuten Stufe 2
+      d1: 5     # Minuten Stufe 1
+
+    actions:
+      # Abtau-Neustart: kein Sanftanlauf, Quiet Mode normalisieren
+      # (optional danach: Automation "WP Quiet nach Abtauung")
+      - if:
+          - condition: state
+            entity_id: binary_sensor.wp_abtauung_aktiv
+            state: 'on'
+        then:
+          - action: select.select_option
+            target:
+              entity_id: select.panasonic_heat_pump_main_quiet_mode_level
+            data:
+              option: "Off"
+          - stop: "Neustart durch Abtauung"
+
+      # Start mit Quiet Mode 3
+      - action: select.select_option
+        target:
+          entity_id: select.panasonic_heat_pump_main_quiet_mode_level
+        data:
+          option: "3"
+
+      - delay:
+          minutes: "{{ d3 }}"
+
+      - condition: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        state: "on"
+
+      # Auf Stufe 2
+      - action: select.select_option
+        target:
+          entity_id: select.panasonic_heat_pump_main_quiet_mode_level
+        data:
+          option: "2"
+
+      - delay:
+          minutes: "{{ d2 }}"
+
+      - condition: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        state: "on"
+
+      # Auf Stufe 1
+      - action: select.select_option
+        target:
+          entity_id: select.panasonic_heat_pump_main_quiet_mode_level
+        data:
+          option: "1"
+
+      - delay:
+          minutes: "{{ d1 }}"
+
+      - condition: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        state: "on"
+
+      # Quiet Mode ausschalten
+      - action: select.select_option
+        target:
+          entity_id: select.panasonic_heat_pump_main_quiet_mode_level
+        data:
+          option: "Off"
+
+
+  # --------------------------------------------------------------------------
+  # QUIET MODE NACH ABTAUUNG   -- NEU
+  #
+  # Schalter: input_boolean.wp_quiet_nach_abtauung (Standard AUS)
+  # Dauer je Stufe: input_number.wp_quiet_abtau_stufe3_min / _stufe2_min /
+  #                 _stufe1_min (Minuten, 0 = Stufe überspringen)
+  # Ablauf ab dem ENDE der Abtauung: Stufe 3 -> 2 -> 1 -> Off.
+  # Abbruch (Quiet Mode wird Off), wenn der Kompressor ausgeht oder erneut
+  # abgetaut wird.
+  # --------------------------------------------------------------------------
+  - alias: "WP Quiet nach Abtauung"
+    id: wp_quiet_nach_abtauung
+    description: >
+      Optionaler Sanftanlauf nach dem Ende einer Abtauung, Dauer je Stufe
+      über Helfer einstellbar.
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.wp_abtauung_aktiv
+        from: 'on'
+        to: 'off'
+        id: abtau_ende
+      - trigger: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        to: 'off'
+        id: abbruch
+    conditions:
+      - condition: state
+        entity_id: input_boolean.wp_quiet_nach_abtauung
+        state: 'on'
+      - condition: template
+        value_template: >
+          {{ states('input_select.wp_modus') in ['Übergang', 'Fastsommer', 'Winter', 'Urlaub'] }}
+    variables:
+      d3: "{{ states('input_number.wp_quiet_abtau_stufe3_min') | float(0) }}"
+      d2: "{{ states('input_number.wp_quiet_abtau_stufe2_min') | float(0) }}"
+      d1: "{{ states('input_number.wp_quiet_abtau_stufe1_min') | float(0) }}"
+    actions:
+      # Kompressor aus => laufende Sequenz beenden
+      - if:
+          - condition: trigger
+            id: abbruch
+        then:
+          - stop: "Kompressor aus"
+
+      # Stufe 3
+      - if:
+          - condition: template
+            value_template: "{{ d3 > 0 }}"
+        then:
+          - action: select.select_option
+            target:
+              entity_id: select.panasonic_heat_pump_main_quiet_mode_level
+            data:
+              option: "3"
+          - delay:
+              minutes: "{{ d3 }}"
+      - condition: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        state: "on"
+      - condition: state
+        entity_id: binary_sensor.wp_abtauung_aktiv
+        state: "off"
+
+      # Stufe 2
+      - if:
+          - condition: template
+            value_template: "{{ d2 > 0 }}"
+        then:
+          - action: select.select_option
+            target:
+              entity_id: select.panasonic_heat_pump_main_quiet_mode_level
+            data:
+              option: "2"
+          - delay:
+              minutes: "{{ d2 }}"
+      - condition: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        state: "on"
+      - condition: state
+        entity_id: binary_sensor.wp_abtauung_aktiv
+        state: "off"
+
+      # Stufe 1
+      - if:
+          - condition: template
+            value_template: "{{ d1 > 0 }}"
+        then:
+          - action: select.select_option
+            target:
+              entity_id: select.panasonic_heat_pump_main_quiet_mode_level
+            data:
+              option: "1"
+          - delay:
+              minutes: "{{ d1 }}"
+      - condition: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        state: "on"
+
+      # Quiet Mode aus
+      - action: select.select_option
+        target:
+          entity_id: select.panasonic_heat_pump_main_quiet_mode_level
+        data:
+          option: "Off"
+
+
+
+  # --------------------------------------------------------------------------
+  # WARMWASSER-HEIZSTAB                                                 (Punkt 3)
+  #
+  # Ab heizstab_ab_temp (48 °C) im Warmwasserbetrieb gibt diese Automation den
+  # internen Heizstab der WP frei (select ...dhw_heater_state = free) und erzwingt
+  # ihn (switch ...force_heater_state). Die WP muss für die letzten Grad nicht
+  # mehr bei 56-59 °C VL, ca. 3,5 MPa und 105 °C Heißgas arbeiten.
+  # Nach dem Warmwasser (Ventil != Tank), bei Urlaub oder wenn die Bedingung
+  # nicht mehr stimmt: Heizstab wieder gesperrt.
+  # Nur aktiv in den Modi Übergang, Fastsommer, Winter und Urlaub (dort immer
+  # gesperrt). In den Modi Aus/Sommer fasst die Automation nichts an.
+  #
+  # Hinweis: Der Heizstab hat COP 1, die WP bei diesen Temperaturen laut Log ca. 1,8-2.
+  # Darum standardmäßig nur bei PV-Überschuss (heizstab_pv_min_w). 0 = immer.
+  # --------------------------------------------------------------------------
+  - alias: "WP Warmwasser Heizstab"
+    id: wp_warmwasser_heizstab
+    description: >
+      Gibt den internen Heizstab der WP in den letzten Grad der Warmwasserbereitung frei.
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: /2
+      - trigger: state
+        entity_id:
+          - sensor.panasonic_heat_pump_main_dhw_temp
+          - sensor.panasonic_heat_pump_main_threeway_valve_state
+          - input_select.wp_modus
+    conditions:
+      - condition: template
+        value_template: "{{ states('input_select.wp_modus') in ['Übergang', 'Fastsommer', 'Winter', 'Urlaub'] }}"
+    variables:
+      # ============================ KONFIGURATION ============================
+      heizstab_ab_temp: 48        # °C Speichertemperatur, ab hier Heizstab frei
+      heizstab_pv_min_w: 4000     # PV Ø15min muss darüber liegen (0 = immer)
+      heizstab_batt_min: 40        # Batterie mindestens % (0 = egal)
+      heizstab_hysterese: 2       # K: einmal frei, bleibt er frei bis heizstab_ab_temp - 2 K
+
+      # ============================ BERECHNUNG ===============================
+      dhw: "{{ states('sensor.panasonic_heat_pump_main_dhw_temp') | float(0) }}"
+      pv_mittel: "{{ states('sensor.pv_leistung_mittel_15min') | float(0) }}"
+      batt_soc: "{{ states('sensor.goodwe_battery_state_of_charge') | float(0) }}"
+      urlaub: "{{ is_state('input_select.wp_modus', 'Urlaub') }}"
+      ist_frei: "{{ is_state('select.panasonic_heat_pump_main_dhw_heater_state', 'free') }}"
+      # Rückmeldung der WP (im Log gibt es diese Entität als binary_sensor)
+      ist_force: "{{ is_state('binary_sensor.panasonic_heat_pump_main_force_heater_state', 'on') }}"
+      # Der Speicherfühler hat 1 K Auflösung und springt um die Schwelle (Log 05.11. 10:28:
+      # 48 -> 47 -> 48 sperrte den Heizstab sofort wieder). Darum Hysterese.
+      dhw_ok: >
+        {{ dhw >= heizstab_ab_temp
+           or (ist_frei and dhw >= heizstab_ab_temp - heizstab_hysterese) }}
+      soll_an: >
+        {{ not urlaub
+           and is_state('sensor.panasonic_heat_pump_main_threeway_valve_state', 'Tank')
+           and dhw_ok
+           and pv_mittel >= heizstab_pv_min_w
+           and batt_soc >= heizstab_batt_min }}
+    actions:
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ soll_an and not (ist_frei and ist_force) }}"
+            sequence:
+              - action: select.select_option
+                target:
+                  entity_id: select.panasonic_heat_pump_main_dhw_heater_state
+                data:
+                  option: free
+              - action: switch.turn_on
+                target:
+                  entity_id: switch.panasonic_heat_pump_main_force_heater_state
+          - conditions:
+              - condition: template
+                value_template: "{{ not soll_an and (ist_frei or ist_force) }}"
+            sequence:
+              - action: switch.turn_off
+                target:
+                  entity_id: switch.panasonic_heat_pump_main_force_heater_state
+              - action: select.select_option
+                target:
+                  entity_id: select.panasonic_heat_pump_main_dhw_heater_state
+                data:
+                  option: blocked
+
+
+  # --------------------------------------------------------------------------
+  # PUMPE NACHTS DROSSELN (nur Winter)                                  (Punkt 7)
+  #
+  # Nachts (t_von bis t_bis) wird number.panasonic_heat_pump_main_max_pump_duty von
+  # 254 auf duty_nacht gesenkt. Laut Log gilt ungefähr: Duty 124 = 30 l/min,
+  # 131 = 32 l/min, 197 = 42 l/min. Duty 128 ergibt also ca. 31 l/min.
+  # Schutz gegen Abschalten: Steht die WP auf Minimalfrequenz (hz <= Boden + hz_toleranz und seit
+  # hz_stabil_min Minuten unverändert, d. h. sie regelt nicht weiter herunter) und der VL liegt
+  # trotzdem freigabe_delta K über Soll, wird die Drosselung für
+  # freigabe_sperre_min Minuten aufgehoben. V4.1: Die Minimalfrequenz hängt von der
+  # Außentemperatur ab: AT > 4 °C = 19 Hz, AT <= 4 °C = 34 Hz.
+  # Tagsüber, in anderen Modi und beim
+  # Warmwasser gilt wieder duty_normal.
+  # --------------------------------------------------------------------------
+  - alias: "WP Pumpe Nacht"
+    id: wp_pumpe_nacht
+    description: >
+      Begrenzt die Pumpendrehzahl im Winter nachts auf ca. 30 l/min (leisere Heizkörper).
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: /1               # V4.1: jede Minute (vorher /2), damit die Freigabe rechtzeitig kommt
+      - trigger: state
+        entity_id: input_select.wp_modus
+      - trigger: homeassistant
+        event: start
+    variables:
+      # ============================ KONFIGURATION ============================
+      t_von: '21:00'              # Drosselung ab
+      t_bis: '06:30'              # Drosselung bis
+      duty_nacht: 120             # max. Pumpen-Duty nachts (ca. 31 l/min)
+      duty_normal: 254            # normaler Wert
+      freigabe_delta: 1.8         # VL_ist - VL_soll ab hier droht Takt-Abschaltung ...
+      # ... und die WP läuft schon (fast) auf Minimum. V4.1: Minimalfrequenz je Außentemperatur:
+      at_grenze: 4                # Außentemperatur (°C): darüber / bis einschließlich darunter
+      hz_boden_warm: 20           # AT > at_grenze: minimale Frequenz
+      hz_boden_kalt: 35           # AT <= at_grenze: minimale Frequenz
+      hz_toleranz: 2              # "am Boden" = hz <= Boden + Toleranz
+      hz_stabil_min: 2            # V4.1: ... und die Frequenz hat sich seit so vielen Minuten nicht mehr geändert
+                                  #   (= die WP regelt nicht weiter herunter, obwohl der VL zu hoch ist)
+      freigabe_sperre_min: 20     # so lange bleibt die Drosselung dann aufgehoben
+
+      # ============================ BERECHNUNG ===============================
+      jetzt: "{{ now().strftime('%H:%M') }}"
+      winter: "{{ is_state('input_select.wp_modus', 'Winter') }}"
+      nacht: "{{ jetzt >= t_von or jetzt < t_bis }}"
+      duty_ist: "{{ states('number.panasonic_heat_pump_main_max_pump_duty') | float(0) }}"
+      hz: "{{ states('sensor.panasonic_heat_pump_main_compressor_freq') | float(0) }}"
+      delta: >
+        {{ states('sensor.panasonic_heat_pump_main_main_outlet_temp') | float(0)
+           - states('sensor.panasonic_heat_pump_main_main_target_temp') | float(0) }}
+      gesperrt: >
+        {{ now().timestamp() < (state_attr('input_datetime.wp_pumpe_sperre_bis', 'timestamp') | float(0)) }}
+      at: "{{ states('sensor.panasonic_heat_pump_main_outside_temp') | float(0) }}"
+      hz_boden: "{{ hz_boden_warm if at > at_grenze else hz_boden_kalt }}"
+      # Sekunden seit der letzten Änderung der Kompressorfrequenz
+      hz_konstant_s: >
+        {{ (now() - states.sensor.panasonic_heat_pump_main_compressor_freq.last_changed).total_seconds() }}
+      freigabe_noetig: >
+        {{ delta >= freigabe_delta and 10 < hz <= hz_boden + hz_toleranz
+           and hz_konstant_s >= hz_stabil_min * 60 }}
+    actions:
+      - choose:
+          # Kein Winter-Nachtbetrieb => normaler Wert (nur wenn Modus bekannt/aktiv)
+          - conditions:
+              - condition: template
+                value_template: "{{ not (winter and nacht) and duty_ist != duty_normal and duty_ist > 0 }}"
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_max_pump_duty
+                data:
+                  value: '{{ duty_normal }}'
+
+          # Takt-Gefahr nachts => Drosselung aufheben
+          - conditions:
+              - condition: template
+                value_template: "{{ winter and nacht and freigabe_noetig }}"
+            sequence:
+              - action: input_datetime.set_datetime
+                target:
+                  entity_id: input_datetime.wp_pumpe_sperre_bis
+                data:
+                  timestamp: "{{ (now().timestamp() + freigabe_sperre_min * 60) | int }}"
+              - if:
+                  - condition: template
+                    value_template: "{{ duty_ist != duty_normal }}"
+                then:
+                  - action: number.set_value
+                    target:
+                      entity_id: number.panasonic_heat_pump_main_max_pump_duty
+                    data:
+                      value: '{{ duty_normal }}'
+
+          # Nachts im Winter drosseln (nicht während Sperre, Warmwasser oder Abtauung)
+          - conditions:
+              - condition: template
+                value_template: "{{ winter and nacht and not gesperrt and duty_ist != duty_nacht }}"
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_max_pump_duty
+                data:
+                  value: '{{ duty_nacht }}'
+
+
+  # --------------------------------------------------------------------------
+  # URLAUB: Umschaltung                                                 (Punkt 1)
+  #
+  # Beim Wechsel in den Modus Urlaub: Betriebsart "Heat only", Heizstab gesperrt,
+  # Legionellenschaltung beendet (falls gerade aktiv). Beim Urlaub wird weder
+  # Warmwasser bereitet noch eine Legionellenschaltung gestartet.
+  # Nach dem Urlaub zählt der Legionellen-Zähler weiter (letzter Lauf bleibt):
+  # nach > 14 Tagen startet am ersten Tag um 12:30 Uhr eine Legionellenschaltung.
+  # --------------------------------------------------------------------------
+  - alias: "WP Urlaub Umschaltung"
+    id: wp_urlaub_umschaltung
+    description: >
+      Beim Wechsel in den Urlaubsmodus Warmwasser, Heizstab und Legionellenschaltung abschalten.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: input_select.wp_modus
+        to: Urlaub
+    actions:
+      - action: switch.turn_off
+        target:
+          entity_id:
+            - switch.tasmota
+            - switch.panasonic_heat_pump_main_force_heater_state
+      - action: input_boolean.turn_off
+        target:
+          entity_id:
+            - input_boolean.legionellenschaltung_aktiv
+            - input_boolean.wp_nach_ww
+            - input_boolean.wp_pv_modus
+      - action: select.select_option
+        target:
+          entity_id: select.panasonic_heat_pump_main_dhw_heater_state
+        data:
+          option: blocked
+      - if:
+          - condition: template
+            value_template: >
+              {{ states('select.panasonic_heat_pump_main_operating_mode_state') != 'Heat only' }}
+        then:
+          - action: select.select_option
+            target:
+              entity_id: select.panasonic_heat_pump_main_operating_mode_state
+            data:
+              option: 'Heat only'
+
+  # --------------------------------------------------------------------------
+  # WARMWASSER GLOBAL AUS                                               (Punkt 21)
+  #
+  # Schaltest Du input_boolean.wp_warmwasser_aktiv aus, werden eine laufende
+  # Legionellenschaltung (Heizstab aus) und eine laufende Warmwasserbereitung
+  # (Betriebsart zurück auf "Heat only") sofort beendet. Neue Starts blockieren die
+  # Automationen selbst (Optimierung, Winter, Legionellen, Wunsch-Warmwasser).
+  # Im Modus Urlaub gibt es unabhängig vom Schalter nie Warmwasser.
+  # --------------------------------------------------------------------------
+  - alias: "WP Warmwasser global aus"
+    id: wp_warmwasser_global_aus
+    description: >
+      Beendet laufendes Warmwasser und die Legionellenschaltung, wenn der globale Schalter ausgeht.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.wp_warmwasser_aktiv
+        to: 'off'
+    actions:
+      - if:
+          - condition: state
+            entity_id: input_boolean.legionellenschaltung_aktiv
+            state: 'on'
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.legionellenschaltung_aktiv
+          - action: switch.turn_off
+            target:
+              entity_id: switch.tasmota
+      - if:
+          - condition: template
+            value_template: >
+              {{ states('select.panasonic_heat_pump_main_operating_mode_state') == 'Heat+DHW' }}
+        then:
+          - action: select.select_option
+            target:
+              entity_id: select.panasonic_heat_pump_main_operating_mode_state
+            data:
+              option: 'Heat only'
+
+  # --------------------------------------------------------------------------
+  # LEGIONELLENSCHALTUNG (eine Automation statt 3)   -- NEU
+  #
+  # Ersetzt die UI-Automationen
+  #   "WP Legionellen Start bei PV Ueberschuss",
+  #   "Legionellenschaltung Ende " und "Legionellenschaltung Ende Fallback".
+  # Diese bitte löschen/deaktivieren, sonst laufen sie doppelt.
+  # Benötigt weiterhin die Helfer input_boolean.legionellenschaltung_aktiv,
+  # input_datetime.legionellenschaltung_letzter_lauf und switch.tasmota.
+  #
+  # Ablauf (alle 5 Minuten geprüft, überlebt einen HA-Neustart):
+  #   START (Stufen, jeweils nur zwischen t_start_frueh und t_start_spaet, WP an):
+  #     1) > 8 Tage seit letztem Lauf UND PV Ø15min > 10 kW
+  #     2) > 11 Tage UND PV Ø15min > 5 kW UND Batterie >= 80 %
+  #     3) > 14 Tage: ab t_fix (12:30), egal wie viel PV
+  #   HEIZSTAB: heizstab_nach_min Minuten nach dem Start (WP heizt bis dahin vor)
+  #   ENDE: Speicher > 61 °C (effektiv 62 °C) seit 5 Min -> alles aus, Datum setzen
+  #   NEU: Im Modus Urlaub wird keine Legionellenschaltung gestartet.
+  #   TIMEOUT: nach max_dauer_min ohne Erfolg -> alles aus, Hinweis in HA,
+  #            neuer Versuch frühestens morgen (Datum = jetzt - (min_tage - 1) Tage)
+  # --------------------------------------------------------------------------
+  - alias: "WP Legionellenschaltung"
+    id: wp_legionellenschaltung
+    description: >
+      Start bei PV-Überschuss (mit Winter-Stufen und Zeit-Fallback), Heizstab
+      nach Verzögerung, Ende bei Temperatur oder Timeout.
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: /5
+        id: tick
+      - trigger: state
+        entity_id: binary_sensor.wp_legionellen_temperatur_erreicht
+        to: 'on'
+        id: tick
+    variables:
+      # ============================ KONFIGURATION ============================
+      min_tage: 10                 # Stufe 1: Mindestabstand zum letzten Lauf
+      min_tage_2: 14              # Stufe 2: ab hier reichen 5 kW PV + Batterie >= 80 %
+      min_tage_3: 21              # Stufe 3: ab hier Zeit-Fallback
+      pv_start_w: 10000           # Stufe 1
+      pv_start_w_2: 5000          # Stufe 2
+      soc_start_2: 80
+      t_start_frueh: '10:00'
+      t_start_spaet: '16:00'
+      t_fix: '13:00'              # Stufe 3: Start zu dieser Zeit
+      ww_ziel: 57                 # WP-Zieltemperatur beim Start (Heizstab macht den Rest)
+      heizstab_nach_temp: 54
+      max_dauer_min: 240
+
+      # ============================ BERECHNUNG ===============================
+      jetzt: "{{ now().strftime('%H:%M') }}"
+      aktiv: "{{ is_state('input_boolean.legionellenschaltung_aktiv', 'on') }}"
+      tage_seit: >
+        {{ (now().timestamp()
+            - (state_attr('input_datetime.legionellenschaltung_letzter_lauf', 'timestamp') | float(0)))
+           / 86400 }}
+      laufzeit_min: >
+        {{ ((now() - states.input_boolean.legionellenschaltung_aktiv.last_changed).total_seconds() / 60)
+           if aktiv else 0 }}
+      temp_ok: "{{ is_state('binary_sensor.wp_legionellen_temperatur_erreicht', 'on') }}"
+      pv_mittel: "{{ states('sensor.pv_leistung_mittel_15min') | float(0) }}"
+      batt_soc: "{{ states('sensor.goodwe_battery_state_of_charge') | float(0) }}"
+      stufe_1: "{{ tage_seit > min_tage and pv_mittel > pv_start_w }}"
+      stufe_2: >
+        {{ tage_seit > min_tage_2 and pv_mittel > pv_start_w_2 and batt_soc >= soc_start_2 }}
+      stufe_3: "{{ tage_seit > min_tage_3 and jetzt >= t_fix }}"
+      start_ok: >
+        {{ t_start_frueh <= jetzt < t_start_spaet
+           and not is_state('input_select.wp_modus', 'Urlaub')
+           and is_state('input_boolean.wp_warmwasser_aktiv', 'on')
+           and (stufe_1 or stufe_2 or stufe_3) }}
+
+    actions:
+      - choose:
+          # 1) ENDE: Temperatur erreicht
+          - conditions:
+              - condition: template
+                value_template: "{{ aktiv and temp_ok }}"
+            sequence:
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.legionellenschaltung_aktiv
+              - action: input_datetime.set_datetime
+                target:
+                  entity_id: input_datetime.legionellenschaltung_letzter_lauf
+                data:
+                  datetime: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
+              - action: switch.turn_off
+                target:
+                  entity_id: switch.tasmota
+
+          # 2) TIMEOUT: Temperatur nicht erreicht
+          - conditions:
+              - condition: template
+                value_template: "{{ aktiv and laufzeit_min > max_dauer_min }}"
+            sequence:
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.legionellenschaltung_aktiv
+              - action: switch.turn_off
+                target:
+                  entity_id: switch.tasmota
+              - action: persistent_notification.create
+                data:
+                  title: "Legionellenschaltung"
+                  message: >
+                    Speichertemperatur wurde nach {{ max_dauer_min }} Minuten nicht
+                    erreicht (aktuell {{ states('sensor.panasonic_heat_pump_main_dhw_temp') }} °C).
+                    Heizstab aus, neuer Versuch frühestens morgen. Bitte Heizstab
+                    (switch.tasmota) prüfen.
+
+          # 3) HEIZSTAB EIN nach Verzögerung
+          - conditions:
+              - condition: template
+                value_template: "{{ aktiv and states('sensor.aquarea_heatpump_aquarea_tank_actual_tank_temperature') | float(0) >= heizstab_nach_temp }}"
+              - condition: state
+                entity_id: switch.tasmota
+                state: 'off'
+            sequence:
+              - action: switch.turn_on
+                target:
+                  entity_id: switch.tasmota
+
+          # 4) START
+          - conditions:
+              - condition: template
+                value_template: "{{ not aktiv and start_ok }}"
+              - condition: state
+                entity_id: switch.panasonic_heat_pump_main_heatpump_state
+                state: 'on'
+            sequence:
+              - action: input_boolean.turn_on
+                target:
+                  entity_id: input_boolean.legionellenschaltung_aktiv
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_dhw_target_temp
+                data:
+                  value: '{{ ww_ziel }}'
+              - action: select.select_option
+                target:
+                  entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                data:
+                  option: Heat+DHW
+
+
+
+  # --------------------------------------------------------------------------
+  # MODUS AUTOMATIK nach Wettervorhersage                               (Punkt 5)
+  #
+  # Läuft einmal täglich (uhrzeit, Standard 20:30) und bildet den Mittelwert der
+  # Tagesmittel (= (Höchst- + Tiefstwert) / 2) der nächsten prognose_tage Tage aus
+  # weather.forecast_home (Met.no):
+  #   unter t_winter_unter            => Winter
+  #   t_winter_unter ... t_fastsommer => Übergang
+  #   ab t_fastsommer                 => Fastsommer
+  # Hysterese (hysterese K) gegen Hin- und Herspringen: Zurück aus Winter erst ab
+  # t_winter_unter + hysterese, zurück aus Fastsommer erst unter t_fastsommer - hysterese.
+  #
+  # TESTBETRIEB: Solange umschalten: false ist, kommt nur die Telegram-Nachricht.
+  # Auf true setzen, dann wird der Modus auch wirklich umgestellt.
+  # Nur aktiv, wenn input_boolean.wp_modus_auto an ist, und nur aus den Modi
+  # Winter / Übergang / Fastsommer heraus (Urlaub, Aus und Sommer bleiben unberührt).
+  # --------------------------------------------------------------------------
+  - alias: "WP Modus Automatik"
+    id: wp_modus_automatik
+    description: >
+      Empfiehlt (oder setzt) den WP-Modus anhand der Wettervorhersage.
+    mode: single
+    triggers:
+      - trigger: time
+        at: "20:30:00"
+        id: zeit
+    conditions:
+      - condition: state
+        entity_id: input_boolean.wp_modus_auto
+        state: 'on'
+      - condition: state
+        entity_id: input_select.wp_modus
+        state:
+          - Winter
+          - Übergang
+          - Fastsommer
+    variables:
+      # ============================ KONFIGURATION ============================
+      umschalten: false           # <-- false = nur Telegram, true = Modus wirklich umstellen
+      immer_melden: true         # true = täglich eine Nachricht, auch ohne Umstellung
+      wetter: weather.forecast_home
+      prognose_tage: 2            # Mittelwert aus morgen (1) und übermorgen (2)
+      t_winter_unter: 2.0         # unter diesem Tagesmittel: Winter
+      t_fastsommer: 8.0           # ab diesem Tagesmittel: Fastsommer
+      hysterese: 1.0
+
+      # ============================ BERECHNUNG ===============================
+      aktuell: "{{ states('input_select.wp_modus') }}"
+    actions:
+      - action: weather.get_forecasts
+        target:
+          entity_id: "{{ wetter }}"
+        data:
+          type: daily
+        response_variable: fc
+      - variables:
+          tage: >
+            {% set ns = namespace(w=[]) %}
+            {% for f in (fc[wetter]['forecast'] if (fc is mapping and wetter in fc) else []) %}
+              {% set dd = (as_local(as_datetime(f.datetime)).date() - now().date()).days %}
+              {% if 1 <= dd <= prognose_tage and f.get('temperature') is not none and f.get('templow') is not none %}
+                {% set ns.w = ns.w + [ {'tag': dd, 'mittel': ((f.temperature | float) + (f.templow | float)) / 2} ] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.w }}
+          t_mittel: >
+            {{ ((tage | map(attribute='mittel') | sum) / (tage | count)) | round(1) if (tage | count) > 0 else none }}
+          ziel: >
+            {% if t_mittel is none %}{{ aktuell }}
+            {% elif aktuell == 'Winter' %}
+              {% if t_mittel < t_winter_unter + hysterese %}Winter
+              {% elif t_mittel >= t_fastsommer + hysterese %}Fastsommer
+              {% else %}Übergang{% endif %}
+            {% elif aktuell == 'Fastsommer' %}
+              {% if t_mittel >= t_fastsommer - hysterese %}Fastsommer
+              {% elif t_mittel < t_winter_unter %}Winter
+              {% else %}Übergang{% endif %}
+            {% else %}
+              {% if t_mittel < t_winter_unter %}Winter
+              {% elif t_mittel >= t_fastsommer %}Fastsommer
+              {% else %}Übergang{% endif %}
+            {% endif %}
+          tage_text: >
+            {% for t in tage %}{{ 'morgen' if t.tag == 1 else 'übermorgen' if t.tag == 2 else 'in ' ~ t.tag ~ ' Tagen' }} {{ t.mittel | round(1) }} °C{{ ', ' if not loop.last }}{% endfor %}
+      - choose:
+          # Keine Prognose verfügbar
+          - conditions:
+              - condition: template
+                value_template: "{{ t_mittel is none }}"
+            sequence:
+              - action: telegram_bot.send_message
+                data:
+                  chat_id: 35011269
+                  parse_mode: plain_text
+                  message: >
+                    ⚠️ WP Modus Automatik: Keine Tagesprognose von {{ wetter }} verfügbar.
+                    Modus bleibt {{ aktuell }}.
+          # Umstellung wäre fällig
+          - conditions:
+              - condition: template
+                value_template: "{{ ziel != aktuell }}"
+            sequence:
+              - action: telegram_bot.send_message
+                data:
+                  chat_id: 35011269
+                  parse_mode: plain_text
+                  message: >
+                    🌡️ WP Modus: {{ aktuell }} → {{ ziel }}
+                    (Ø-Prognose {{ t_mittel }} °C: {{ tage_text }}).
+                    {{ 'Modus wird jetzt umgestellt.' if umschalten else 'TESTBETRIEB: keine Umstellung, nur Hinweis.' }}
+              - if:
+                  - condition: template
+                    value_template: "{{ umschalten }}"
+                then:
+                  - action: input_select.select_option
+                    target:
+                      entity_id: input_select.wp_modus
+                    data:
+                      option: "{{ ziel }}"
+          # Keine Umstellung, aber Meldung gewünscht
+          - conditions:
+              - condition: template
+                value_template: "{{ immer_melden }}"
+            sequence:
+              - action: telegram_bot.send_message
+                data:
+                  chat_id: 35011269
+                  parse_mode: plain_text
+                  message: >
+                    🌡️ WP Modus bleibt {{ aktuell }} (Ø-Prognose {{ t_mittel }} °C: {{ tage_text }}).
+
+  # --------------------------------------------------------------------------
+  # PUMPE ENTLASTEN (ΔT-Regelung)   -- aus wp_pumpe.yaml übernommen
+  #
+  # Läuft nur in den Modi Übergang, Fastsommer und Winter (Fastsommer ergänzt).
+  # Abtau-Entität auf binary_sensor.wp_abtauung_aktiv umgestellt.
+  # Die Datei wp_pumpe.yaml danach löschen (Helfer wp_pumpe_entlasten sonst doppelt).
+  # --------------------------------------------------------------------------
+  - alias: "WP Pumpe entlasten"
+    id: wp_pumpe_entlasten
+    description: >
+      Besitzer des ΔT-Ziels: Basis tagsüber 4 K, im Winter nachts 5 K (V4).
+      Läuft die Pumpe bei Teillast mit hohem Durchfluss und kleinem ΔT, wird das
+      ΔT-Ziel tagsüber von 4 auf 5 K angehoben. Die WP regelt die Pumpe dann langsam
+      herunter. Zurück auf 4 K bei: Durchfluss niedrig genug, ΔT wieder hoch,
+      Abtauung, Warmwasser, Kompressor aus. Im Winter bei hoher Last greift die
+      Regel nicht, weil dann ΔT groß ist.
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: time_pattern
+        minutes: /3
+        id: tick
+      - trigger: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        to: 'off'
+        id: reset
+      - trigger: state
+        entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+        to: Tank
+        id: reset
+      - trigger: state
+        entity_id: binary_sensor.wp_abtauung_aktiv
+        to: 'on'
+        id: reset
+      - trigger: homeassistant
+        event: start
+        id: reset
+    conditions:
+      - condition: template
+        value_template: "{{ states('input_select.wp_modus') in ['Übergang', 'Fastsommer', 'Winter', 'Urlaub'] }}"
+    variables:
+      # ============================ KONFIGURATION ============================
+      delta_entity: number.panasonic_heat_pump_main_heat_delta   # <-- PRÜFEN
+      # V4: Diese Automation ist der EINZIGE Besitzer des ΔT-Ziels (Basiswert je Tageszeit):
+      delta_normal: 4              # Basis-ΔT-Ziel tagsüber (und in allen Modi außer Winter-Nacht)
+      delta_nacht: 5               # Basis-ΔT-Ziel im Modus Winter nachts
+      t_nacht_start: '19:00'       # Winter-Nacht ab ... (wie "WP Optimierung Winter")
+      t_nacht_ende: '07:30'        # ... bis
+      delta_boost: 5               # angehobenes Ziel tagsüber (Boost nur, wenn Basis darunter liegt)
+      flow_start: 38               # Boost nur wenn Durchfluss darüber (l/min)
+      dt_start: 3.5                # ...und ΔT (VL-RL) darunter (K)
+      laufzeit_min: 10             # Kompressor muss so lange laufen
+      flow_ende: 34                # Boost beenden wenn Durchfluss so weit gesunken
+      dt_ende: 4.6                 # Sicherheit: Boost beenden wenn ΔT so groß wird
+      max_boost_min: 120           # Notbremse: nach so langer Zeit zurücksetzen
+
+      # ============================ BERECHNUNG ===============================
+      jetzt: "{{ now().strftime('%H:%M') }}"
+      winter_nacht: >
+        {{ is_state('input_select.wp_modus', 'Winter')
+           and (jetzt >= t_nacht_start or jetzt < t_nacht_ende) }}
+      delta_basis: "{{ delta_nacht if winter_nacht else delta_normal }}"
+      delta_ist: "{{ states(delta_entity) | float(none) }}"
+      flow: "{{ states('sensor.panasonic_heat_pump_main_pump_flow') | float(0) }}"
+      dt: >
+        {{ (states('sensor.panasonic_heat_pump_main_main_outlet_temp') | float(0)
+            - states('sensor.panasonic_heat_pump_main_main_inlet_temp') | float(0)) }}
+      boost: "{{ is_state('input_boolean.wp_pumpe_entlasten', 'on') }}"
+      heizt: >
+        {{ is_state('sensor.panasonic_heat_pump_main_threeway_valve_state', 'Room')
+           and is_state('binary_sensor.wp_abtauung_aktiv', 'off') }}
+    actions:
+      - choose:
+          # --- Zurücksetzen --------------------------------------------------
+          - conditions:
+              - condition: template
+                value_template: "{{ boost }}"
+              - condition: template
+                value_template: >
+                  {{ trigger.id == 'reset'
+                     or not heizt
+                     or flow <= flow_ende
+                     or dt >= dt_ende
+                     or (now() - states.input_boolean.wp_pumpe_entlasten.last_changed).total_seconds()
+                        > max_boost_min * 60 }}
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: "{{ delta_entity }}"
+                data:
+                  value: "{{ delta_basis }}"
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.wp_pumpe_entlasten
+
+          # --- Basiswert angleichen (Tag 4 / Winter-Nacht 5), kein Boost aktiv ----------
+          # Läuft bei jedem Tick (nur im Heizbetrieb) und bei jedem Reset-Ereignis
+          # (Kompressor aus, Warmwasser, Abtauung, HA-Start). So bleibt das ΔT-Ziel nach
+          # dem Reset nicht auf 4, wenn nachts 5 gelten soll.
+          - conditions:
+              - condition: template
+                value_template: >
+                  {{ not boost and delta_ist is not none
+                     and (delta_ist - delta_basis) | abs > 0.01
+                     and (trigger.id == 'reset' or heizt) }}
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: "{{ delta_entity }}"
+                data:
+                  value: "{{ delta_basis }}"
+
+          # --- Boost starten -------------------------------------------------
+          # Nur wenn der Basiswert unter dem Boost-Wert liegt (nachts im Winter ist die Basis schon 5).
+          - conditions:
+              - condition: trigger
+                id: tick
+              - condition: template
+                value_template: "{{ not boost and heizt and delta_basis < delta_boost }}"
+              - condition: template
+                value_template: "{{ flow > flow_start and dt < dt_start and dt > 0 }}"
+              - condition: state
+                entity_id: binary_sensor.wp_kompressor_aktiv
+                state: 'on'
+                for:
+                  minutes: "{{ laufzeit_min }}"
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+                for: '00:10:00'
+            sequence:
+              - action: number.set_value
+                target:
+                  entity_id: "{{ delta_entity }}"
+                data:
+                  value: "{{ delta_boost }}"
+              - action: input_boolean.turn_on
+                target:
+                  entity_id: input_boolean.wp_pumpe_entlasten
+
+  # --------------------------------------------------------------------------
+  # STATISTIK (V4): Tageszähler. Siehe auch die Sensoren "WP Letzte Laufzeit", "WP Letzte Pause",
+  # "WP Kompressorstarts 24h", "WP Kompressorlaufzeit 24h", "WP Warmwasserzeit 24h",
+  # "WP Stillstand Heizbetrieb 24h" (oben im Block sensor/template).
+  #   counter.wp_kurzlaeufe_heute : Kompressorläufe < kurz_min Minuten im Heizbetrieb
+  #                                 (ohne Warmwasser und ohne Abtauung)
+  #   Um 00:00 werden alle drei Tageszähler auf 0 gesetzt.
+  # --------------------------------------------------------------------------
+  - alias: "WP Statistik"
+    id: wp_statistik
+    description: >
+      Zählt Kurzläufe des Kompressors und setzt die Tageszähler um Mitternacht zurück.
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.wp_kompressor_aktiv
+        from: 'on'
+        to: 'off'
+        id: stopp
+      - trigger: time
+        at: '00:00:00'
+        id: mitternacht
+    variables:
+      kurz_min: 10
+    actions:
+      - choose:
+          - conditions:
+              - condition: trigger
+                id: mitternacht
+            sequence:
+              - action: counter.reset
+                target:
+                  entity_id:
+                    - counter.wp_kurzlaeufe_heute
+                    - counter.wp_waechter_heute
+                    - counter.wp_anlaufschutz_heute
+          - conditions:
+              - condition: trigger
+                id: stopp
+              - condition: template
+                value_template: >
+                  {{ (trigger.to_state.last_changed - trigger.from_state.last_changed).total_seconds()
+                     < kurz_min * 60 }}
+              - condition: state
+                entity_id: sensor.panasonic_heat_pump_main_threeway_valve_state
+                state: Room
+              - condition: state
+                entity_id: binary_sensor.wp_abtauung_aktiv
+                state: 'off'
+            sequence:
+              - action: counter.increment
+                target:
+                  entity_id: counter.wp_kurzlaeufe_heute
+
+  # --------------------------------------------------------------------------
+  # WARMWASSER JETZT (V4)
+  #
+  # Schalter input_boolean.wp_ww_jetzt (bzw. Skript script.wp_warmwasser_jetzt mit Dialog für
+  # die Wunschtemperatur). Beim Einschalten:
+  #   Ziel = input_number.wp_ww_jetzt_ziel, WP wird bei Bedarf eingeschaltet (Kalt-Pause
+  #   beendet), Zieltemperatur gesetzt, Betriebsart Heat+DHW => die WP heizt sofort.
+  # Ende (alle 2 Min geprüft): Speicher >= Ziel (oder Ziel - toleranz_k, wenn die WP die Bereitung
+  #   selbst beendet hat), oder Zeitlimit max_min. Dann Betriebsart zurück auf "Heat only",
+  #   Schalter aus, Telegram.
+  # Beendet die WP die Bereitung früher (z. B. maximale WW-Laufzeit im Installateurmenü), wird sie
+  #   nach 2 Min erneut gestartet, solange das Ziel nicht erreicht ist.
+  # Schalter aus = Abbruch (Betriebsart zurück auf "Heat only").
+  # Ändert sich das Ziel bei laufender Bereitung, gilt der neue Wert sofort.
+  # Läuft eine Legionellenschaltung, wird die Anforderung abgelehnt (Hinweis in HA).
+  # Der Wunsch gilt unabhängig vom Modus (auch Urlaub) und vom Schalter wp_warmwasser_aktiv.
+  # --------------------------------------------------------------------------
+  - alias: "WP Warmwasser jetzt"
+    id: wp_warmwasser_jetzt
+    description: >
+      Heizt auf Knopfdruck sofort auf die gewünschte Warmwassertemperatur.
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.wp_ww_jetzt
+        to: 'on'
+        id: start
+      - trigger: state
+        entity_id: input_boolean.wp_ww_jetzt
+        to: 'off'
+        id: abbruch
+      - trigger: state
+        entity_id: input_number.wp_ww_jetzt_ziel
+        id: ziel
+      - trigger: time_pattern
+        minutes: /2
+        id: tick
+    variables:
+      # ============================ KONFIGURATION ============================
+      ww_modus: Heat+DHW
+      ww_modus_danach: 'Heat only'
+      max_min: 120                # Zeitlimit (Min), dann Abbruch
+      toleranz_k: 1               # Ende auch bei Ziel - 1 K, wenn die WP die Bereitung selbst beendet hat
+      ventil_ruhe_s: 120          # so lange muss das Ventil auf Heizen stehen, bevor neu gestartet wird
+
+      # ============================ BERECHNUNG ===============================
+      aktiv: "{{ is_state('input_boolean.wp_ww_jetzt', 'on') }}"
+      ziel: "{{ states('input_number.wp_ww_jetzt_ziel') | float(50) }}"
+      dhw: "{{ states('sensor.panasonic_heat_pump_main_dhw_temp') | float(none) }}"
+      wp_an: "{{ is_state('switch.panasonic_heat_pump_main_heatpump_state', 'on') }}"
+      modus_ist: "{{ states('select.panasonic_heat_pump_main_operating_mode_state') }}"
+      ventil_tank: "{{ is_state('sensor.panasonic_heat_pump_main_threeway_valve_state', 'Tank') }}"
+      ventil_s: >
+        {{ (now() - states.sensor.panasonic_heat_pump_main_threeway_valve_state.last_changed).total_seconds() }}
+      start_min: >
+        {{ ((now() - states.input_boolean.wp_ww_jetzt.last_changed).total_seconds() / 60) if aktiv else 0 }}
+      legionellen: "{{ is_state('input_boolean.legionellenschaltung_aktiv', 'on') }}"
+    actions:
+      - choose:
+          # 1) Legionellenschaltung läuft: Anforderung ablehnen
+          - conditions:
+              - condition: template
+                value_template: "{{ aktiv and legionellen and trigger.id in ['start', 'ziel'] }}"
+            sequence:
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.wp_ww_jetzt
+              - action: persistent_notification.create
+                data:
+                  title: "Warmwasser jetzt"
+                  message: >
+                    Die Legionellenschaltung läuft gerade. "Warmwasser jetzt" wurde nicht gestartet.
+
+          # 2) Abbruch von Hand (oder Ende): Betriebsart zurück, wenn noch Warmwasser angefordert ist
+          - conditions:
+              - condition: template
+                value_template: "{{ trigger.id == 'abbruch' and not legionellen and modus_ist == ww_modus }}"
+            sequence:
+              - action: select.select_option
+                target:
+                  entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                data:
+                  option: '{{ ww_modus_danach }}'
+
+          # 3) Start/neues Ziel, Speicher ist schon warm genug
+          - conditions:
+              - condition: template
+                value_template: >
+                  {{ aktiv and trigger.id in ['start', 'ziel'] and dhw is not none and dhw >= ziel }}
+            sequence:
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.wp_ww_jetzt
+              - action: telegram_bot.send_message
+                data:
+                  chat_id: 35011269
+                  parse_mode: plain_text
+                  message: >
+                    🚿 Warmwasser jetzt: Speicher hat schon {{ dhw }} °C (Ziel {{ ziel | int }} °C). Nichts zu tun.
+
+          # 4) Start oder neues Ziel: sofort heizen
+          - conditions:
+              - condition: template
+                value_template: "{{ aktiv and trigger.id in ['start', 'ziel'] }}"
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ not wp_an }}"
+                then:
+                  - action: input_boolean.turn_off
+                    target:
+                      entity_id: input_boolean.wp_kalt_pause
+                  - action: switch.turn_on
+                    target:
+                      entity_id: switch.panasonic_heat_pump_main_heatpump_state
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.wp_nach_ww
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_dhw_target_temp
+                data:
+                  value: '{{ ziel }}'
+              - action: select.select_option
+                target:
+                  entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                data:
+                  option: '{{ ww_modus }}'
+
+          # 5) Ende: Ziel erreicht (oder WP hat selbst beendet) bzw. Zeitlimit
+          - conditions:
+              - condition: template
+                value_template: >
+                  {{ aktiv and trigger.id == 'tick'
+                     and ((dhw is not none and dhw >= ziel)
+                          or (dhw is not none and not ventil_tank and ventil_s >= ventil_ruhe_s
+                              and start_min >= 5 and dhw >= ziel - toleranz_k)
+                          or start_min > max_min) }}
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ modus_ist == ww_modus }}"
+                then:
+                  - action: select.select_option
+                    target:
+                      entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                    data:
+                      option: '{{ ww_modus_danach }}'
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.wp_ww_jetzt
+              - action: telegram_bot.send_message
+                data:
+                  chat_id: 35011269
+                  parse_mode: plain_text
+                  message: >
+                    🚿 Warmwasser jetzt: {{ dhw }} °C um {{ now().strftime('%H:%M') }} Uhr
+                    (Ziel {{ ziel | int }} °C{{ ', Zeitlimit erreicht' if start_min > max_min else '' }}).
+
+          # 6) WP hat die Warmwasserbereitung beendet, Ziel aber nicht erreicht: neu starten
+          - conditions:
+              - condition: template
+                value_template: >
+                  {{ aktiv and trigger.id == 'tick' and not ventil_tank and ventil_s >= ventil_ruhe_s
+                     and modus_ist != ww_modus
+                     and dhw is not none and dhw < ziel }}
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ not wp_an }}"
+                then:
+                  - action: switch.turn_on
+                    target:
+                      entity_id: switch.panasonic_heat_pump_main_heatpump_state
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.wp_nach_ww
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_dhw_target_temp
+                data:
+                  value: '{{ ziel }}'
+              - action: select.select_option
+                target:
+                  entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                data:
+                  option: '{{ ww_modus }}'
+
+  # --------------------------------------------------------------------------
+  # ZIRKULATION (V4)
+  #
+  # Ersetzt die UI-Automationen "Zirkulation Start" und "Zirkulation Stop nach 5 Minuten".
+  # Die alten bitte löschen/deaktivieren, sonst laufen sie doppelt.
+  # Der Helfer input_datetime.zirkulation_letzter_start bleibt der bestehende UI-Helfer.
+  #
+  #   Start-Auslöser (unverändert): Speicher > 46 °C (nur mit Heizstab oder Heat+DHW),
+  #     feste Uhrzeiten (Mo-Fr 06:30, Sa/So 07:30, dazu 11:50 / 13:00 / 16:00 / 17:45 / 21:45).
+  #   NEU: 1 Stunde Sperre ab dem letzten Start für diese Auslöser (vorher nur 30 Min und nur
+  #     bei den Uhrzeiten, die Temperatur-Auslöser hatten gar keine Sperre).
+  #   NEU: Legionellenschaltung aktiv und Speicher > 59 °C => Zirkulation 15 Min statt 5 Min,
+  #     OHNE 1-h-Sperre, aber nur EINMAL pro Legionellenlauf. Das verhindert den Mehrfach-
+  #     Trigger, wenn die Zirkulation den Speicher kurz unter 59 °C drückt und er wieder
+  #     darüber steigt: Gemerkt wird der Zeitpunkt in input_datetime.wp_zirkulation_legio_letzter;
+  #     er muss älter sein als der Beginn des Legionellenlaufs.
+  #     Zusätzlich alle 5 Min geprüft, falls der Speicher schon beim Start über 59 °C lag
+  #     (dann gäbe es keinen Übergang "unter -> über 59 °C").
+  #   Die Legionellen-Zirkulation setzt ebenfalls zirkulation_letzter_start (sperrt danach die
+  #     normalen Auslöser für 1 h).
+  #   Der Stopp setzt zirkulation_letzter_start NICHT mehr (das war ein Fehler: die Sperre
+  #     zählte dadurch ab Ende statt ab Start).
+  #   Die Sperre zählt ab dem Start. Bei 5 Min Laufzeit also 55 Min nach dem Ende.
+  # --------------------------------------------------------------------------
+  - alias: "Zirkulation Start"
+    id: zirkulation_start
+    description: >
+      Startet die Zirkulationspumpe nach Temperatur oder Uhrzeit, 1 h Sperre, Legionellen
+      (> 59 °C) 15 Min einmal pro Lauf.
+    mode: single
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.panasonic_heat_pump_main_dhw_temp
+        above: 48
+        id: temp_46
+      - trigger: numeric_state
+        entity_id: sensor.panasonic_heat_pump_main_dhw_temp
+        above: 59
+        id: legio
+      - trigger: time_pattern
+        minutes: /5
+        id: legio
+      - trigger: time
+        at:
+          - '06:30:00'
+          - '07:30:00'
+          - '11:50:00'
+          - '13:00:00'
+          - '16:00:00'
+          - '17:45:00'
+          - '21:45:00'
+        id: schedule
+    variables:
+      # ============================ KONFIGURATION ============================
+      sperre_s: 3600               # Sperre ab dem letzten Start (Sekunden)
+      legio_temp: 59               # Legionellen-Zirkulation bei Speicher über ... °C
+
+      # ============================ BERECHNUNG ===============================
+      zeit: "{{ now().strftime('%H:%M') }}"
+      werktag: "{{ now().weekday() < 5 }}"
+      zeit_ok: >
+        {{ (werktag and zeit == '06:30')
+           or (not werktag and zeit == '07:30')
+           or zeit in ['11:50', '13:00', '16:00', '17:45', '21:45'] }}
+      letzter_ts: "{{ state_attr('input_datetime.zirkulation_letzter_start', 'timestamp') | float(0) }}"
+      gesperrt: "{{ now().timestamp() - letzter_ts <= sperre_s }}"
+      dhw: "{{ states('sensor.panasonic_heat_pump_main_dhw_temp') | float(0) }}"
+      legio_aktiv: "{{ is_state('input_boolean.legionellenschaltung_aktiv', 'on') }}"
+      legio_start_ts: >
+        {{ states.input_boolean.legionellenschaltung_aktiv.last_changed.timestamp() if legio_aktiv else 0 }}
+      legio_letzte_ts: "{{ state_attr('input_datetime.wp_zirkulation_legio_letzter', 'timestamp') | float(0) }}"
+      legio_offen: "{{ legio_letzte_ts < legio_start_ts }}"
+    conditions:
+      - condition: template
+        value_template: >
+          {{ (trigger.id == 'legio' and legio_aktiv and dhw > legio_temp and legio_offen)
+             or (not gesperrt and (
+                  (trigger.id == 'temp_46'
+                   and (is_state('switch.tasmota', 'on')
+                        or is_state('select.panasonic_heat_pump_main_operating_mode_state', 'Heat+DHW')))
+                  or (trigger.id == 'schedule' and zeit_ok))) }}
+    actions:
+      - action: switch.turn_on
+        target:
+          entity_id: switch.tasmota_tasmota4
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.zirkulation_letzter_start
+        data:
+          timestamp: "{{ now().timestamp() | int }}"
+      - if:
+          - condition: template
+            value_template: "{{ trigger.id == 'legio' }}"
+        then:
+          - action: input_datetime.set_datetime
+            target:
+              entity_id: input_datetime.wp_zirkulation_legio_letzter
+            data:
+              timestamp: "{{ now().timestamp() | int }}"
+
+  # Stopp: normal nach 5 Min, Legionellen-Zirkulation nach 15 Min.
+  # Die Legionellen-Zirkulation erkennt man daran, dass wp_zirkulation_legio_letzter jünger als
+  # 2 Minuten ist. Ändert sich dieser Zeitpunkt, während die Pumpe schon läuft (normale
+  # Zirkulation läuft gerade), startet der Stopp-Timer neu mit 15 Min (mode: restart).
+  - alias: "Zirkulation Stop"
+    id: zirkulation_stop
+    description: >
+      Schaltet die Zirkulationspumpe nach 5 Minuten (Legionellen: 15 Minuten) wieder aus.
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: switch.tasmota_tasmota4
+        to: 'on'
+      - trigger: state
+        entity_id: input_datetime.wp_zirkulation_legio_letzter
+    conditions:
+      - condition: state
+        entity_id: switch.tasmota_tasmota4
+        state: 'on'
+    variables:
+      dauer_normal_min: 5
+      dauer_legio_min: 15
+      legio_lauf: >
+        {{ now().timestamp() - (state_attr('input_datetime.wp_zirkulation_legio_letzter', 'timestamp') | float(0)) < 120 }}
+      dauer_min: "{{ dauer_legio_min if legio_lauf else dauer_normal_min }}"
+    actions:
+      - delay:
+          minutes: "{{ dauer_min }}"
+      - condition: state
+        entity_id: switch.tasmota_tasmota4
+        state: 'on'
+      - action: switch.turn_off
+        target:
+          entity_id: switch.tasmota_tasmota4
+
+  # --------------------------------------------------------------------------
+  # WUNSCH-WARMWASSER                                                  (Punkt 17)
+  #
+  # Du stellst abends in input_datetime.wp_ww_wunsch die Uhrzeit ein, zu der das Wasser
+  # warm sein soll (z.B. 09:00 zum Duschen). 00:00 = kein Wunsch.
+  #   - Die nächste Uhrzeit gilt: ist 09:00 schon vorbei, ist morgen 09:00 gemeint.
+  #   - pruefen_min_vor Minuten (60) vorher wird geprüft: ist der Speicher <= ww_min (40 °C),
+  #     wird auf ww_ziel (43 °C) nachgeheizt. Ist er wärmer, passiert nichts.
+  #   - Kleiner Unterschied (<= heizstab_max_diff K): Heizstab (switch.tasmota).
+  #     Sonst die WP (Zieltemperatur 43 °C, Betriebsart Heat+DHW).
+  #     Hat der Heizstab nach heizstab_fallback_min Min. 43 °C nicht geschafft, startet
+  #     zusätzlich die WP.
+  #   - Bei 43 °C wird alles beendet (Heizstab aus, Betriebsart zurück). Nach dem Termin
+  #     (+ nachlauf_min) wird der Wunsch automatisch auf 00:00 gelöscht.
+  #   - Die normale Warmwasser-Ladung des Tages bleibt unberührt (sie startet bei < 45 °C
+  #     nach den Regeln der Modus-Automation).
+  #   - Während einer Legionellenschaltung passiert nichts.
+  # Läuft in allen Modi außer Urlaub und nur bei eingeschaltetem input_boolean.wp_warmwasser_aktiv
+  # (sonst wird Laufendes beendet und nichts gestartet).
+  # Ist die WP aus (z.B. Kalt-Pause), wird sie für die WP-Variante
+  # eingeschaltet; der Heizstab geht auch bei ausgeschalteter WP.
+  # --------------------------------------------------------------------------
+  - alias: "WP Wunsch Warmwasser"
+    id: wp_wunsch_warmwasser
+    description: >
+      Einmaliger Warmwasser-Wunsch: 1 h vorher prüfen, bei <= 40 °C per Heizstab oder WP auf 43 °C heizen.
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: /2
+        id: tick
+      - trigger: state
+        entity_id: input_datetime.wp_ww_wunsch
+        id: neu
+    variables:
+      # ============================ KONFIGURATION ============================
+      ww_ziel: 43                 # °C, Temperatur zum Wunschzeitpunkt
+      ww_min: 40                  # °C, nur nachheizen wenn Speicher <= diesem Wert (eine Stunde vorher)
+      pruefen_min_vor: 60         # Min. vor dem Termin wird geprüft/gestartet
+      spaet_min_vor: 10           # in den letzten 10 Min. vor dem Termin wird nicht mehr neu gestartet
+      heizstab_erlaubt: true      # false = immer die WP
+      heizstab_entity: switch.tasmota
+      heizstab_max_diff: 5        # K: bis zu diesem Unterschied (ww_ziel - Speicher) nimmt er den Heizstab
+      heizstab_fallback_min: 30   # nach so vielen Min. ohne Erfolg zusätzlich die WP
+      nachlauf_min: 10            # so lange nach dem Termin bleibt der Wunsch gespeichert
+      ww_modus: Heat+DHW          # Betriebsart für die WP-Bereitung
+      ww_modus_danach: 'Heat only'
+
+      # ============================ BERECHNUNG ===============================
+      jetzt_ts: "{{ now().timestamp() }}"
+      zeit: "{{ states('input_datetime.wp_ww_wunsch') }}"
+      gesetzt: "{{ zeit not in ['unknown', 'unavailable', '00:00:00'] }}"
+      ziel_ts_alt: "{{ state_attr('input_datetime.wp_ww_wunsch_ziel', 'timestamp') | float(0) }}"
+      # gespeicherter Termin gehört zur eingestellten Uhrzeit?
+      ziel_zeit_gleich: "{{ ziel_ts_alt > 0 and (ziel_ts_alt | timestamp_custom('%H:%M:%S')) == zeit }}"
+      abgelaufen: "{{ gesetzt and ziel_zeit_gleich and ziel_ts_alt < jetzt_ts - nachlauf_min * 60 }}"
+      # nächster Zeitpunkt mit dieser Uhrzeit (heute, sonst morgen)
+      neu_ts: >
+        {% if gesetzt %}
+          {% set t = today_at(zeit) %}
+          {{ (t if t.timestamp() > jetzt_ts else t + timedelta(days=1)).timestamp() }}
+        {% else %}0{% endif %}
+      ziel_ts: "{{ neu_ts if (trigger.id == 'neu' or not ziel_zeit_gleich) else ziel_ts_alt }}"
+      rest_min: "{{ (ziel_ts - jetzt_ts) / 60 }}"
+      dhw: "{{ states('sensor.panasonic_heat_pump_main_dhw_temp') | float(99) }}"
+      diff: "{{ ww_ziel - dhw }}"
+      status: "{{ states('input_text.wp_ww_wunsch_status') }}"
+      status_min: >
+        {{ (now() - states.input_text.wp_ww_wunsch_status.last_changed).total_seconds() / 60 }}
+      wp_an: "{{ is_state('switch.panasonic_heat_pump_main_heatpump_state', 'on') }}"
+      legionellen: "{{ is_state('input_boolean.legionellenschaltung_aktiv', 'on') }}"
+      ww_erlaubt: >
+        {{ is_state('input_boolean.wp_warmwasser_aktiv', 'on')
+           and not is_state('input_select.wp_modus', 'Urlaub') }}
+      ventil_tank: "{{ is_state('sensor.panasonic_heat_pump_main_threeway_valve_state', 'Tank') }}"
+      wp_modus_ist: "{{ states('select.panasonic_heat_pump_main_operating_mode_state') }}"
+      nimm_heizstab: "{{ heizstab_erlaubt and (diff <= heizstab_max_diff or not wp_an) }}"
+
+    actions:
+      - choose:
+          # 0) Legionellenschaltung läuft: nichts anfassen
+          - conditions:
+              - condition: template
+                value_template: "{{ legionellen }}"
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ status != '' }}"
+                then:
+                  - action: input_text.set_value
+                    target:
+                      entity_id: input_text.wp_ww_wunsch_status
+                    data:
+                      value: ''
+
+          # 1) Kein Wunsch (mehr) gesetzt oder Warmwasser nicht erlaubt (global aus / Urlaub):
+          #    eventuell Laufendes beenden
+          - conditions:
+              - condition: template
+                value_template: "{{ not gesetzt or not ww_erlaubt }}"
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ status != '' }}"
+                then:
+                  - if:
+                      - condition: template
+                        value_template: "{{ 'Heizstab' in status }}"
+                    then:
+                      - action: switch.turn_off
+                        target:
+                          entity_id: "{{ heizstab_entity }}"
+                  - if:
+                      - condition: template
+                        value_template: "{{ 'WP' in status and wp_modus_ist == ww_modus and not ventil_tank and ww_modus_danach | length > 0 }}"
+                    then:
+                      - action: select.select_option
+                        target:
+                          entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                        data:
+                          option: '{{ ww_modus_danach }}'
+                  - action: input_text.set_value
+                    target:
+                      entity_id: input_text.wp_ww_wunsch_status
+                    data:
+                      value: ''
+
+          # 2) Termin vorbei (+ nachlauf_min): aufräumen und Wunsch löschen
+          - conditions:
+              - condition: template
+                value_template: "{{ abgelaufen }}"
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ 'Heizstab' in status }}"
+                then:
+                  - action: switch.turn_off
+                    target:
+                      entity_id: "{{ heizstab_entity }}"
+              - if:
+                  - condition: template
+                    value_template: "{{ 'WP' in status and wp_modus_ist == ww_modus and not ventil_tank and ww_modus_danach | length > 0 }}"
+                then:
+                  - action: select.select_option
+                    target:
+                      entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                    data:
+                      option: '{{ ww_modus_danach }}'
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.wp_ww_wunsch_status
+                data:
+                  value: ''
+              - action: input_datetime.set_datetime
+                target:
+                  entity_id: input_datetime.wp_ww_wunsch
+                data:
+                  time: "00:00:00"
+
+          # 3) Neuer Wunsch (oder neue Uhrzeit): Termin speichern, laufende Aktion verwerfen
+          - conditions:
+              - condition: template
+                value_template: "{{ trigger.id == 'neu' or not ziel_zeit_gleich }}"
+            sequence:
+              - action: input_datetime.set_datetime
+                target:
+                  entity_id: input_datetime.wp_ww_wunsch_ziel
+                data:
+                  timestamp: "{{ neu_ts | int }}"
+              - if:
+                  - condition: template
+                    value_template: "{{ status != '' }}"
+                then:
+                  - if:
+                      - condition: template
+                        value_template: "{{ 'Heizstab' in status }}"
+                    then:
+                      - action: switch.turn_off
+                        target:
+                          entity_id: "{{ heizstab_entity }}"
+                  - action: input_text.set_value
+                    target:
+                      entity_id: input_text.wp_ww_wunsch_status
+                    data:
+                      value: ''
+
+          # 4) Temperatur erreicht: Heizstab aus, Betriebsart zurück
+          - conditions:
+              - condition: template
+                value_template: "{{ status != '' and dhw >= ww_ziel }}"
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ 'Heizstab' in status }}"
+                then:
+                  - action: switch.turn_off
+                    target:
+                      entity_id: "{{ heizstab_entity }}"
+              - if:
+                  - condition: template
+                    value_template: "{{ 'WP' in status and wp_modus_ist == ww_modus and not ventil_tank and ww_modus_danach | length > 0 }}"
+                then:
+                  - action: select.select_option
+                    target:
+                      entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                    data:
+                      option: '{{ ww_modus_danach }}'
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.wp_ww_wunsch_status
+                data:
+                  value: ''
+              - action: telegram_bot.send_message
+                data:
+                  chat_id: 35011269
+                  parse_mode: plain_text
+                  message: >
+                    🚿 Wunsch-Warmwasser: {{ dhw }} °C erreicht um {{ now().strftime('%H:%M') }}
+                    (Termin {{ zeit[:5] }}).
+
+          # 5) Heizstab schafft es nicht: zusätzlich die WP
+          - conditions:
+              - condition: template
+                value_template: "{{ status == 'Heizstab' and status_min >= heizstab_fallback_min and dhw < ww_ziel }}"
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ not wp_an }}"
+                then:
+                  - action: input_boolean.turn_off
+                    target:
+                      entity_id: input_boolean.wp_kalt_pause
+                  - action: switch.turn_on
+                    target:
+                      entity_id: switch.panasonic_heat_pump_main_heatpump_state
+              - action: number.set_value
+                target:
+                  entity_id: number.panasonic_heat_pump_main_dhw_target_temp
+                data:
+                  value: '{{ ww_ziel }}'
+              - action: select.select_option
+                target:
+                  entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                data:
+                  option: '{{ ww_modus }}'
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.wp_ww_wunsch_status
+                data:
+                  value: 'Heizstab+WP'
+
+          # 6) Start: eine Stunde vorher, Speicher <= ww_min
+          - conditions:
+              - condition: template
+                value_template: >
+                  {{ status == '' and rest_min <= pruefen_min_vor and rest_min > spaet_min_vor
+                     and dhw <= ww_min }}
+            sequence:
+              - choose:
+                  # a) kleiner Unterschied: Heizstab
+                  - conditions:
+                      - condition: template
+                        value_template: "{{ nimm_heizstab }}"
+                    sequence:
+                      - action: switch.turn_on
+                        target:
+                          entity_id: "{{ heizstab_entity }}"
+                      - action: input_text.set_value
+                        target:
+                          entity_id: input_text.wp_ww_wunsch_status
+                        data:
+                          value: 'Heizstab'
+                  # b) läuft schon eine WW-Bereitung (normal): nur beobachten
+                  - conditions:
+                      - condition: template
+                        value_template: "{{ wp_an and wp_modus_ist == ww_modus }}"
+                    sequence:
+                      - action: input_text.set_value
+                        target:
+                          entity_id: input_text.wp_ww_wunsch_status
+                        data:
+                          value: 'extern'
+                # c) großer Unterschied: WP
+                default:
+                  - if:
+                      - condition: template
+                        value_template: "{{ not wp_an }}"
+                    then:
+                      - action: input_boolean.turn_off
+                        target:
+                          entity_id: input_boolean.wp_kalt_pause
+                      - action: switch.turn_on
+                        target:
+                          entity_id: switch.panasonic_heat_pump_main_heatpump_state
+                  - action: number.set_value
+                    target:
+                      entity_id: number.panasonic_heat_pump_main_dhw_target_temp
+                    data:
+                      value: '{{ ww_ziel }}'
+                  - action: select.select_option
+                    target:
+                      entity_id: select.panasonic_heat_pump_main_operating_mode_state
+                    data:
+                      option: '{{ ww_modus }}'
+                  - action: input_text.set_value
+                    target:
+                      entity_id: input_text.wp_ww_wunsch_status
+                    data:
+                      value: 'WP'
+              - action: telegram_bot.send_message
+                data:
+                  chat_id: 35011269
+                  parse_mode: plain_text
+                  message: >
+                    🚿 Wunsch-Warmwasser für {{ zeit[:5] }}: Speicher {{ dhw }} °C, heize auf
+                    {{ ww_ziel }} °C ({{ 'Heizstab' if nimm_heizstab else 'WP' }}).
